@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -12,8 +12,13 @@ import type { Provider } from "../../src/llm/client.js";
 
 const config = { name: "fake", model: "fake", protocol: "openai" as const, base_url: "http://localhost", api_key: "unused", thinking: false };
 describe("observed read evidence", () => {
-  it("records paging, overlap, repeat and changed content without stuffing the complete file into recovery", async () => {
-    const workDir = mkdtempSync(join(tmpdir(), "qicode-evidence-")); const path = join(workDir, "sample.ts");
+  it.each(["directory", "alias"])("records and restores project-relative read evidence through a workspace %s", async (kind) => {
+    const parent = mkdtempSync(join(tmpdir(), "qicode-evidence-"));
+    const project = join(parent, "project");
+    mkdirSync(project);
+    const workDir = kind === "alias" ? join(parent, "alias") : project;
+    if (kind === "alias") symlinkSync(project, workDir, process.platform === "win32" ? "junction" : "dir");
+    const path = join(workDir, "sample.ts");
     const original = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n"); writeFileSync(path, original);
     let step = 0; const offsets = [0, 1, 0, 0];
     const provider: Provider = { config, async *stream() {
