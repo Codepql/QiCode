@@ -1,5 +1,5 @@
 import React from "react";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render } from "ink-testing-library";
@@ -24,6 +24,37 @@ const providerConfig: ProviderConfig = {
 };
 
 describe("App", () => {
+  it("reuses S for edits in the main session until /permission reset", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "qicode-session-edits-"));
+    let step = 0;
+    const provider: Provider = { config: providerConfig, async *stream(request) {
+      if (request.systemPrompt === "test") {
+        const file = Math.floor(step / 2) + 1;
+        if (step++ % 2 === 0) yield { type: "tool_call_complete", toolId: "write-" + file, toolName: "WriteFile", arguments: { file_path: file + ".txt", content: "ok" } };
+        else yield { type: "text_delta", text: "finished-" + file };
+      } else yield { type: "text_delta", text: "NO_MEMORY" };
+      yield { type: "done", stopReason: "stop" };
+    } };
+    const view = render(<App providers={[providerConfig]} workDir={workDir} runtimeFactory={async () => ({ provider, systemPrompt: "test" })} />);
+    const send = (text: string) => { view.stdin.write(text); view.stdin.write("\r"); };
+    const visible = (text: string) => vi.waitFor(() => expect(view.lastFrame()).toContain(text), { timeout: 2500 });
+    try {
+      await visible("test-model");
+      send("write sample one");
+      await visible("[S] 本会话允许项目文件编辑");
+      view.stdin.write("s");
+      await visible("finished-1");
+      send("write sample two");
+      await visible("finished-2");
+      expect(existsSync(join(workDir, "2.txt"))).toBe(true);
+      send("/permission reset");
+      await visible("已清除本会话");
+      send("write sample three");
+      await visible("需要授权");
+      expect(existsSync(join(workDir, "3.txt"))).toBe(false);
+      view.stdin.write("n");
+    } finally { view.unmount(); }
+  });
   it("saves explicitly requested memory after a successful task with no file changes", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "qicode-explicit-memory-"));
     const requests: ChatRequest[] = [];

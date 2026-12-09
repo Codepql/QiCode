@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isChangeInspection, inspectionReminder, inspectionRequestsChecks } from "../../src/agent/task-intent.js";
+import { explicitReadOnly, isChangeInspection, inspectionReminder, inspectionRequestsChecks } from "../../src/agent/task-intent.js";
 import { TaskDelivery } from "../../src/agent/delivery.js";
 import { AutoCompactTrackingState, computeCompactThreshold, manageContext } from "../../src/compact/compact.js";
 import { Conversation } from "../../src/conversation/conversation.js";
@@ -8,6 +8,17 @@ import { layoutChat } from "../../src/tui/chat-layout.js";
 import type { ChatRequest, Provider } from "../../src/llm/client.js";
 
 describe("change inspection latency regressions", () => {
+  it("recognizes analysis, explicit restrictions and subsequent implementation requests", () => {
+    const goal = "查看一下现在的代码，看一下有哪些可以优化的";
+    expect(isChangeInspection(goal)).toBe(true);
+    expect(isChangeInspection(goal + "\n请完善")).toBe(false);
+    for (const limit of ["不能修改代码", "先别动代码", "不要改文件", "只看一下", "不改代码"]) {
+      expect(explicitReadOnly(limit)).toBe(true);
+      expect(isChangeInspection(limit + "，给出修复建议")).toBe(true);
+    }
+    expect(isChangeInspection("分析项目然后修复问题")).toBe(false);
+  });
+
   it("honors read-only review and skips the extra verification turn for small edits", async () => {
     const goal = "请只读审查当前 QiCode 的任务执行链路，给出最小修复方案，不修改文件、不运行测试或构建。";
     expect(isChangeInspection(goal)).toBe(true);

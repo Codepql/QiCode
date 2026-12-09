@@ -6,7 +6,7 @@ import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { Agent } from "../../src/agent/agent.js";
 import { PermissionChecker } from "../../src/permissions/checker.js";
-import { taskApprovalEligible } from "../../src/permissions/task-approval.js";
+import { SessionApprovals, taskApprovalEligible } from "../../src/permissions/task-approval.js";
 import { PermissionDialog } from "../../src/tui/permission-dialog.js";
 import { Conversation } from "../../src/conversation/conversation.js";
 import { ToolRegistry } from "../../src/tools/registry.js";
@@ -20,6 +20,45 @@ import type { ConversationMessage } from "../../src/conversation/types.js";
 const config = { name: "fake", protocol: "openai" as const, model: "fake", api_key: "unused", base_url: "http://unused", thinking: false };
 const workspace = () => mkdtempSync(join(tmpdir(), "qicode-task-approval-"));
 describe("task approvals and ineffective compaction", () => {
+  it("offers S for session edits and keeps the grant separate from commands and explicit restrictions", async () => {
+    const complete = vi.fn();
+    const view = render(<PermissionDialog toolName="EditFile" argsSummary="sample.ts" reason="Mode: default" allowTask sessionScope="edits" onComplete={complete} />);
+    view.stdin.write("s");
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith("allowSession"));
+    view.unmount();
+    const grants = new SessionApprovals();
+    const ask = { effect: "ask" as const, reason: "Mode: default" };
+    grants.grant("EditFile", { file_path: "sample.ts" }, ask);
+    expect(grants.allows("WriteFile", { file_path: "b.ts" }, ask)).toBe(true);
+    expect(grants.allows("Bash", { command: "pnpm test" }, ask)).toBe(false);
+    for (const reason of ["Mode: plan", "Permission rule: ask", "结果未知"]) expect(grants.allows("EditFile", {}, { ...ask, reason })).toBe(false);
+    expect(grants.allows("EditFile", {}, { effect: "deny", reason: "outside" })).toBe(false);
+    grants.clear();
+    expect(grants.allows("EditFile", {}, ask)).toBe(false);
+  });
+  it("reuses only the approved check across turns and suppresses duplicate rejections", async () => {
+    const workDir = workspace();
+    const sessionApprovals = new SessionApprovals();
+    const registry = new ToolRegistry();
+    const executed: string[] = [];
+    registry.register({ name: "Bash", category: "command", description: "mock", schema: () => ({ input_schema: { type: "object" } }),
+      execute: async (args) => { executed.push(String(args.command)); return { output: "ok", isError: false }; } });
+    const asked: string[] = [];
+    for (const commands of [["pnpm test"], ["pnpm test", "pnpm build", "pnpm build", "git push"]]) {
+      const conversation = new Conversation(); conversation.addUserMessage("处理任务");
+      let i = 0;
+      const provider: Provider = { config, async *stream() {
+        const command = commands[i++];
+        if (command) yield { type: "tool_call_complete", toolId: String(i), toolName: "Bash", arguments: { command } };
+        yield { type: "done" };
+      } };
+      const agent = new Agent({ provider, conversation, workDir, registry, sessionApprovals, systemPrompt: "offline", checker: new PermissionChecker(workDir),
+        onPermissionRequest: async (_, args) => { asked.push(String(args.command)); return args.command === "pnpm test" ? "allowSession" : "deny"; } });
+      for await (const _ of agent.run()) { /* consume */ }
+    }
+    expect(asked).toEqual(["pnpm test", "pnpm build", "git push"]);
+    expect(executed).toEqual(["pnpm test", "pnpm test"]);
+  });
   it("makes Enter approve ordinary steps for the task, while Y stays single-use", async () => {
     const complete = vi.fn();
     const view = render(<PermissionDialog toolName="Bash" argsSummary="node task.js" reason="Mode: default" allowTask onComplete={complete} />);

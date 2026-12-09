@@ -215,6 +215,10 @@ pnpm dev
 
 ### 会话与长期使用
 
+内置 ReadFile、EditFile、WriteFile、Glob 和 Grep 按工作区真实路径检查文件访问。项目内的文件可以使用相对路径或绝对路径。Glob 的 `pattern` 使用相对匹配式，通过 `path` 指定搜索目录。命令工具按独立的命令授权规则执行，Shell 和外部程序具有当前操作系统账户的文件访问能力。
+
+在主会话的项目文件编辑授权框按 **S**，本会话后续项目编辑无需重复确认。对独立的 npm / pnpm test、typecheck、lint、build 命令，**S** 仅记住完整相同的命令。这些脚本会运行项目代码，请只在信任的项目使用。输入 `/permission reset`、切换权限模式、新建或恢复会话即可清除临时授权。授权不写入磁盘，不传给子代理，不覆盖路径限制、显式拒绝或结果未知的操作。
+
 常见的独立 `git diff` / `git log` / `git show` 查看命令自动放行，执行时禁用外部 diff、textconv 等辅助程序。`dir` 和最多 8 段简单只读命令组成的 `&&` 链也自动放行，例如 `git status --short && echo "---" && dir`；组合内的 git diff/log/show 也逐段禁用外部辅助程序后放行，例如 git status --short && git log --oneline -5；涉及管道、重定向、程序执行或未识别参数时仍按原权限处理。普通任务首次授权默认选中“本次任务允许编辑和普通命令”，直接按 **Enter 或 T** 确认，后续符合范围的步骤不再逐条询问，任务结束失效，不落盘；已识别的发布、删除、外部操作、显式权限规则和结果未知操作单独处理。也可按 Y 仅允许本次调用、A 记住这条操作、N/Esc 拒绝，无需回车。`/permission mode acceptEdits` 自动允许工作区文件编辑；`/permission mode bypassPermissions` 允许普通工具连续执行，内置危险命令、路径边界和显式拒绝规则仍然生效。
 
 `/resume` 搜索和预览会话，`/resume latest` 恢复最近会话，`/rename 标题` 命名，`/new` 新建。`/model` 选择已配置模型，运行中登记的切换在任务结束后生效。快捷入口为 Alt+S 会话、Alt+M 模型、Alt+T 任务、Alt+B 设置，`/hotkeys` 查看完整按键。

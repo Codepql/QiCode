@@ -20,6 +20,7 @@ export interface ToolMetadata {
 }
 
 export interface ToolContext {
+  pathSandbox?: import("../fs/workspace-path.js").PathSandbox;
   workDir: string;
   abortSignal?: AbortSignal;
   readFiles?: Set<string>;

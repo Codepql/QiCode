@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isMissing } from "./atomic-write.js";
@@ -18,6 +18,8 @@ export function canonicalFilePath(path: string): string {
       return canonical;
     } catch (error) {
       if (!isMissing(error)) throw error;
+      // A dangling link exists even though realpath reports ENOENT.
+      if (lstatSync(current, { throwIfNoEntry: false })) throw error;
       const parent = dirname(current);
       if (parent === current) throw error;
       suffix.unshift(basename(current));

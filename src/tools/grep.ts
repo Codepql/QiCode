@@ -1,3 +1,4 @@
+import { PathSandbox } from "../fs/workspace-path.js";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -42,16 +43,22 @@ export class GrepTool implements Tool {
       return { output: `Error: invalid regular expression: ${message}`, isError: true };
     }
 
-    const searchPath = resolve(ctx.workDir, strArg(args, "path", "."));
+    let root: string;
+    let searchPath: string;
+    try {
+      const sandbox = ctx.pathSandbox ?? new PathSandbox(ctx.workDir);
+      root = sandbox.resolve(".");
+      searchPath = sandbox.resolve(strArg(args, "path", "."));
+    } catch (error) { return { output: String(error), isError: true }; }
     const include = strArg(args, "include");
     if (ctx.abortSignal?.aborted) return { output: "搜索已取消", isError: true };
     const context = Math.min(20, Math.max(0, intArg(args, "context", 0)));
-    const arguments_ = ["--line-number", "--with-filename", "--no-heading", "--color", "never", "--ignore-case", "--no-require-git", "--max-count", String(MAX_RESULTS), "--context", String(context)];
+    const arguments_ = ["--no-config", "--no-follow", "--line-number", "--with-filename", "--no-heading", "--color", "never", "--ignore-case", "--no-require-git", "--max-count", String(MAX_RESULTS), "--context", String(context)];
     if (include) arguments_.push("--glob", include);
     for (const directory of SKIP_DIRS) arguments_.push("--glob", `!**/${directory}/**`);
-    arguments_.push("--", pattern, relative(ctx.workDir, searchPath) || ".");
+    arguments_.push("--", pattern, relative(root, searchPath) || ".");
     try {
-      const { stdout } = await execFileAsync("rg", arguments_, { cwd: ctx.workDir, encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 30_000,
+      const { stdout } = await execFileAsync("rg", arguments_, { cwd: root, encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 30_000,
         ...(ctx.abortSignal ? { signal: ctx.abortSignal } : {}), windowsHide: true });
       const lines = stdout.trimEnd().replaceAll("\\", "/").replace(/^\.\//gm, "").split("\n");
       return { output: lines.slice(0, MAX_RESULTS).join("\n") + (lines.length > MAX_RESULTS ? `\n(results truncated at ${MAX_RESULTS} lines)` : ""), isError: false };
@@ -63,8 +70,8 @@ export class GrepTool implements Tool {
     // Missing rg: git's own file list preserves .gitignore semantics when available.
     let allowed: Set<string> | undefined;
     try {
-      const { stdout } = await execFileAsync("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: ctx.workDir, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 10_000, windowsHide: true, ...(ctx.abortSignal ? { signal: ctx.abortSignal } : {}) });
-      allowed = new Set(stdout.split("\0").map((name) => resolve(ctx.workDir, name)));
+      const { stdout } = await execFileAsync("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 10_000, windowsHide: true, ...(ctx.abortSignal ? { signal: ctx.abortSignal } : {}) });
+      allowed = new Set(stdout.split("\0").map((name) => resolve(root, name)));
     } catch { /* The fallback below is restricted to ordinary local text files. */ }
     const results: string[] = [];
     let skippedLarge = 0;
@@ -77,7 +84,7 @@ export class GrepTool implements Tool {
       try {
         if ((await stat(filePath)).size > 2 * 1024 * 1024) { skippedLarge++; return; }
         const lines = (await readFile(filePath, "utf8")).split("\n");
-        const relativePath = relative(ctx.workDir, filePath).replaceAll("\\", "/");
+        const relativePath = relative(root, filePath).replaceAll("\\", "/");
         for (let index = 0; index < lines.length && results.length < MAX_RESULTS; index += 1) {
           const line = lines[index]?.replace(/\r$/, "") ?? "";
           regex.lastIndex = 0;

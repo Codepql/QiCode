@@ -5,12 +5,12 @@ import { RunMetrics, type ReadEvidence } from "../metrics/run-metrics.js";
 import { measuredProvider } from "../metrics/provider.js";
 import { discoverInstructions } from "../memory/instructions.js";
 import {
-  AutoCompactTrackingState,
+  conversationUsage,
   estimateMessages,
   calibratedContextTokens,
   forceCompact,
   manageContext,
-  type UsageAnchor,
+  type ConversationUsage,
 } from "../compact/compact.js";
 import { RecoveryState } from "../compact/recovery.js";
 import { Conversation } from "../conversation/conversation.js";
@@ -30,6 +30,7 @@ import {
 } from "../prompt/plan-mode.js";
 import {
   PermissionChecker,
+  prepareSafeCommand,
   type Decision,
   type PermissionResponse,
 } from "../permissions/checker.js";
@@ -56,7 +57,7 @@ import { DEFAULT_EXECUTION, ApprovalClock, TaskBudget, awaitWithSignal, abortabl
 import { TaskDelivery, type DeliveryReport } from "./delivery.js";
 import { explicitReadOnly, inspectionReminder, inspectionRequestsChecks, verificationCommandKind, verificationProhibited } from "./task-intent.js";
 import { readOnlyGitCommand } from "../permissions/git-readonly.js";
-import { taskApprovalEligible } from "../permissions/task-approval.js";
+import { taskApprovalEligible, type SessionApprovals } from "../permissions/task-approval.js";
 import { withEvents } from "./event-queue.js";
 
 export const DEFAULT_MAX_ITERATIONS = DEFAULT_EXECUTION.maxIterations;
@@ -69,6 +70,7 @@ export interface AgentConfig {
   finishMetrics?: boolean;
   budget?: EffectiveBudget;
   approvalClock?: ApprovalClock;
+  sessionApprovals?: SessionApprovals;
   provider: Provider;
   registry: ToolRegistry;
   conversation: Conversation;
@@ -100,6 +102,13 @@ export interface AgentConfig {
   ) => Promise<PermissionResponse>;
 }
 
+function isReadOnlyGit(command: string): boolean {
+  // Keep the same AND-chain limit and quoting checks as the shell executor.
+  if (!prepareSafeCommand(command)) return false;
+  return command.split("&&").every((part) => readOnlyGitCommand(part) !== undefined
+    || /^git status(?: (?:--short|--branch|--porcelain(?:=v[12])?|-s|-sb|-bs|-b|-uno))*$/.test(part.trim()) || /^echo (?:---|"---"|'---')$/.test(part.trim()));
+}
+
 export class Agent {
   readonly metrics: RunMetrics;
   readonly effectiveBudget: EffectiveBudget;
@@ -108,13 +117,12 @@ export class Agent {
   readonly #fileVersions = new Map<string, string | null>();
   readonly #checker: PermissionChecker;
   readonly #onPermissionRequest: AgentConfig["onPermissionRequest"];
-  readonly #compactTracking = new AutoCompactTrackingState();
+  readonly #usage: ConversationUsage;
   readonly #recoveryState: RecoveryState;
   readonly #replacementState: ContentReplacementState;
   readonly #activeSkills: ReadonlyMap<string, string>;
   readonly #toolFilter: ((toolName: string) => boolean) | undefined;
   readonly #hookActionExecutor: HookActionExecutor;
-  #usageAnchor: UsageAnchor | null = null;
   readonly #settings: ExecutionSettings;
   readonly #delivery: TaskDelivery;
   #signal: AbortSignal;
@@ -125,6 +133,7 @@ export class Agent {
   #repeatedReadCount = 0;
   readonly #uncertainOperations = new Set<string>();
   #taskApproved = false;
+  readonly #declined = new Set<string>();
   readonly approvalClock: ApprovalClock;
 
   constructor(private readonly config: AgentConfig) {
@@ -138,6 +147,7 @@ export class Agent {
     this.#hookActionExecutor = this.createHookActionExecutor();
     this.effectiveBudget = config.budget ?? resolveBudget(config.provider.config.model, {}, config.execution, { ...(config.contextWindow === undefined ? {} : { contextWindow: config.contextWindow }), ...(config.maxOutput === undefined ? {} : { maxOutput: config.maxOutput }) }, config.provider.config.base_url);
     this.#settings = this.effectiveBudget.execution;
+    this.#usage = conversationUsage(config.conversation, config.provider.config, this.effectiveBudget);
     this.metrics = config.metrics ?? new RunMetrics({ model: config.provider.config.model, protocol: config.provider.config.protocol, contextWindow: this.effectiveBudget.contextWindow, maxOutput: this.effectiveBudget.maxOutput, budgetSource: this.effectiveBudget.source });
     this.#signal = config.abortSignal ?? new AbortController().signal;
     const prompt = config.conversation.getMessages().filter((message) => message.role === "user" && !Conversation.visibleText(message).startsWith("<system-reminder>")).at(-1);
@@ -199,7 +209,10 @@ export class Agent {
     const detachApproval = this.approvalClock.attach(this.#budget, () => { sharedApproval = this.metrics.start("permission", { source: "shared_wait" }); }, () => { if (sharedApproval) this.metrics.end(sharedApproval); sharedApproval = undefined; });
 
     try {
-      if (this.config.trackDelivery) await this.#delivery.initialize();
+      // External hooks can mutate the workspace before the first tool is submitted.
+      if (this.config.trackDelivery && this.config.hookEngine?.mayHaveSideEffects() && !this.#delivery.readOnlyInspection) {
+        await this.#delivery.initialize();
+      }
       await this.fireHook("session_start");
       for (let iteration = 1; iteration <= maxIterations; iteration += 1) {
       if (this.#signal.aborted) {
@@ -209,22 +222,24 @@ export class Agent {
       }
 
       yield { type: "iteration_start", iteration };
-      await this.consumeSteering(this.config.takeSteering?.() ?? []);
+      const pendingSteering = this.config.takeSteering?.() ?? [];
+      if (pendingSteering.length) await this.consumeSteering(pendingSteering);
       const compactResult = await manageContext(
         this.config.conversation,
         this.config.provider,
         this.effectiveBudget.contextWindow,
         this.effectiveBudget.maxOutput,
-        this.#compactTracking,
+        this.#usage.tracking,
         this.#recoveryState,
         this.config.registry.listTools().map((tool) => tool.name),
-        this.#usageAnchor,
+        this.#usage.anchor,
         this.#signal,
         applyBudget(this.config.conversation.getMessages(), this.config.workDir, this.#replacementState, toolOutputBudget(this.effectiveBudget.contextWindow, this.effectiveBudget.maxOutput)),
         this.metrics,
         Math.ceil((this.config.systemPrompt.length + JSON.stringify(toolDefinitions(this.config.registry, checker, this.#toolFilter)).length) / 3.5),
         this.#settings.requestIdleTimeoutMs,
       );
+      if (compactResult.compacted) this.recordCompaction();
       if (compactResult.message !== "") {
         yield {
           type: "compact",
@@ -232,7 +247,6 @@ export class Agent {
           ...(compactResult.boundary === undefined ? {} : { boundary: compactResult.boundary }),
         };
       }
-      if (compactResult.compacted) this.#usageAnchor = null;
       if (compactResult.blocked) {
         yield { type: "error", message: compactResult.message };
         if (this.config.trackDelivery) yield { type: "delivery", report: this.#delivery.report("blocked") };
@@ -281,10 +295,10 @@ export class Agent {
             applyBudget(this.config.conversation.getMessages(), this.config.workDir, this.#replacementState, toolOutputBudget(this.effectiveBudget.contextWindow, this.effectiveBudget.maxOutput)),
             "context-recovery",
           );
-          this.#usageAnchor = null;
+          if (result.compacted) this.recordCompaction();
           yield {
             type: "compact",
-            message: `Compacted after context-length error: ${result.message}`,
+            message: result.compacted ? `上下文超限，已压缩。${result.message}` : result.message,
             ...(result.boundary === undefined ? {} : { boundary: result.boundary }),
           };
           if (!result.compacted) {
@@ -388,12 +402,20 @@ export class Agent {
   }
 
   private async consumeSteering(messages: readonly (string | { goal: string; text: string })[]): Promise<void> {
-    const wasReadOnly = this.#delivery.readOnlyInspection;
+    this.#declined.clear();
+    const inspecting = this.#delivery.readOnlyInspection;
     for (const message of messages) {
       this.config.conversation.addUserMessage(typeof message === "string" ? message : message.text);
       this.#delivery.goal += `\n${typeof message === "string" ? message : message.goal}`;
     }
-    if (wasReadOnly && !this.#delivery.readOnlyInspection && this.config.trackDelivery) await this.#delivery.initialize();
+    if (inspecting && !this.#delivery.readOnlyInspection && this.config.trackDelivery && this.config.hookEngine?.mayHaveSideEffects()) await this.#delivery.initialize();
+  }
+
+  private recordCompaction(): void {
+    this.#usage.anchor = null;
+    this.#usage.generation = this.config.conversation.contextGeneration;
+    this.#usage.tracking.consecutiveFailures = 0;
+    this.#usage.tracking.lastCompactedTokens = estimateMessages(this.config.conversation.getMessages());
   }
 
   private async *streamResponse(
@@ -414,7 +436,7 @@ export class Agent {
     const sentMessageCount = messages.length;
     const sentGeneration = this.config.conversation.contextGeneration;
     const overheadTokens = Math.ceil((this.config.systemPrompt.length + JSON.stringify(tools).length) / 3.5) + estimateMessages(requestMessages.slice(sentMessageCount));
-    const estimatedInput = calibratedContextTokens(apiConversation.getMessages().slice(0, sentMessageCount), this.#usageAnchor, overheadTokens, this.config.conversation.contextGeneration);
+    const estimatedInput = calibratedContextTokens(apiConversation.getMessages().slice(0, sentMessageCount), this.#usage.anchor, overheadTokens, this.config.conversation.contextGeneration);
     if (estimatedInput + this.effectiveBudget.maxOutput >= this.effectiveBudget.contextWindow) return "context_too_long";
     const requestId = randomUUID();
     for (let attempt = 0; ; attempt++) {
@@ -431,7 +453,7 @@ export class Agent {
           if (event.type === "usage") {
             for (const key of ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as const) if (event[key] !== undefined && Number.isFinite(event[key]) && event[key]! >= 0) requestInput[key] = Math.max(requestInput[key] ?? 0, event[key]!);
             const total = (requestInput.inputTokens ?? 0) + (requestInput.cacheReadInputTokens ?? 0) + (requestInput.cacheCreationInputTokens ?? 0);
-            if (total > 0) this.#usageAnchor = { baselineTokens: total, anchorCount: sentMessageCount, overheadTokens, generation: sentGeneration };
+            if (total > 0) this.#usage.anchor = { baselineTokens: total, anchorCount: sentMessageCount, overheadTokens, generation: sentGeneration };
           }
           for (const agentEvent of this.recordEvent(response, event, sentMessageCount)) yield agentEvent;
         }
@@ -519,6 +541,12 @@ export class Agent {
     }
   }
 
+  private isReadOnlyTool(call: ToolUseBlock): boolean {
+    const implementation = this.config.registry.get(call.name)?.constructor;
+    return implementation === ReadFileTool || implementation === GlobTool || implementation === GrepTool || implementation === ToolSearchTool
+      || implementation === BashTool && isReadOnlyGit(String(call.input.command ?? ""));
+  }
+
   private async *executeTools(
     toolUses: readonly ToolUseBlock[],
     checker: PermissionChecker,
@@ -529,11 +557,8 @@ export class Agent {
 
     for (const batch of createExecutionBatches(toolUses, this.config.registry)) {
       const batchResults = yield* withEvents<AgentEvent, ToolExecution[]>((emit) => this.executeBatch(batch, checker, emit));
-      const readOnlyBatch = batchResults.every((result) => {
-        const tool = this.config.registry.get(result.toolName);
-        const implementation = tool?.constructor;
-        return result.result.metadata?.status !== "unknown" && (implementation === ReadFileTool || implementation === GlobTool || implementation === GrepTool || implementation === ToolSearchTool);
-      });
+      const readOnlyBatch = batch.every((call) => this.isReadOnlyTool(call))
+        && batchResults.every((result) => result.result.metadata?.status !== "unknown");
       if (this.config.trackDelivery && (!readOnlyBatch || hooks?.mayHaveSideEffects() && !observeAfterHooks)) await this.#delivery.observe(new Set(batchResults.filter((result) => !result.result.isError && (result.toolName === "EditFile" || result.toolName === "WriteFile")).map((result) => {
         const args = batch.find((call) => call.id === result.toolId)!.input;
         return resolve(this.config.workDir, String(args.file_path));
@@ -599,6 +624,7 @@ export class Agent {
     const metricTools = new Map<string, string>();
     const executor = new StreamingExecutor(this.config.registry, {
       workDir: this.config.workDir,
+      pathSandbox: checker.pathSandbox,
       readFiles: this.#readFiles,
       fileVersions: this.#fileVersions,
       ...(this.config.fileHistory === undefined ? {} : { fileHistory: this.config.fileHistory }),
@@ -630,14 +656,24 @@ export class Agent {
       const kind = verificationCommandKind(command);
       const verificationAllowed = kind !== undefined && inspectionRequestsChecks(goal, kind);
       const verification = toolUse.name === "Bash" && (kind !== undefined || toolUse.input.purpose === "verification" || command.split(/[;&|\r\n]+/).some(verificationCommandKind));
-      const readOnlyCommand = toolUse.name === "Bash" && (readOnlyGitCommand(command) !== undefined || /^git status(?: --short)?$/.test(command));
+      const permittedRead = tool?.category === "read" && (!strictReadOnly || this.isReadOnlyTool(toolUse));
+      const readOnlyCommand = toolUse.name === "Bash" && isReadOnlyGit(command);
       if (verification && (verificationProhibited(goal, kind) || readOnlyInspection && !verificationAllowed)
-          || readOnlyInspection && tool?.category === "write"
-          || strictReadOnly && !["ReadFile", "Glob", "Grep", "ToolSearch"].includes(toolUse.name) && !readOnlyCommand && !verificationAllowed) {
+          || readOnlyInspection && !permittedRead && !readOnlyCommand && !verificationAllowed) {
         executions.set(toolUse.id, { toolId: toolUse.id, toolName: toolUse.name, elapsed: 0, result: { output: "该操作超出用户指定的修改或验证范围，未执行。请按已授权的范围继续，并如实说明验证情况。", isError: true, metadata: { status: "not_executed" } } });
         continue;
       }
-      const target = typeof toolUse.input.file_path === "string" ? resolve(this.config.workDir, toolUse.input.file_path) : undefined;
+      const category = toolCategory(this.config.registry, toolUse.name);
+      const preliminary = checker.check(toolUse.name, category, toolUse.input);
+      if (preliminary.effect === "deny") {
+        executions.set(toolUse.id, { toolId: toolUse.id, toolName: toolUse.name, elapsed: 0,
+          result: { output: "Permission denied: " + preliminary.reason, isError: true, metadata: { status: "not_executed" } } });
+        continue;
+      }
+      const hasFileTarget = (category === "write" || category === "read")
+        && toolUse.name !== "Glob" && toolUse.name !== "Grep";
+      const target = hasFileTarget && typeof toolUse.input.file_path === "string" && toolUse.input.file_path.trim()
+        ? resolve(this.config.workDir, toolUse.input.file_path) : undefined;
       const newInstructions = target ? discoverInstructions(dirname(target)).filter((source) => !this.#instructionPaths.has(source.path)) : [];
       for (const source of newInstructions) {
         this.#instructionPaths.add(source.path);
@@ -666,6 +702,13 @@ export class Agent {
         });
         continue;
       }
+      // An identical retry is not new consent. A new task or user steering can reconsider it.
+      const approvalKey = JSON.stringify([toolUse.name, toolUse.name === "Bash" ? command : toolUse.input]);
+      if (this.#declined.has(approvalKey)) {
+        executions.set(toolUse.id, { toolId: toolUse.id, toolName: toolUse.name, elapsed: 0,
+          result: { output: "用户已拒绝此操作，未再次询问。请继续允许的工作，不要绕过限制。", isError: true, metadata: { status: "not_executed" } } });
+        continue;
+      }
       const hookDecision = await this.config.hookEngine?.firePreToolHooks(
         toolUse.name,
         toolUse.input,
@@ -683,10 +726,13 @@ export class Agent {
         });
         continue;
       }
-      const category = toolCategory(this.config.registry, toolUse.name);
-      let decision = checker.check(toolUse.name, category, toolUse.input);
+      let decision = this.config.hookEngine?.mayHaveSideEffects("pre_tool_use")
+        ? checker.check(toolUse.name, category, toolUse.input) : preliminary;
       const uncertain = this.#uncertainOperations.has(JSON.stringify([toolUse.name, toolUse.input]));
       if (uncertain && category !== "read" && decision.effect !== "deny") decision = { effect: "ask", reason: "上次同一操作开始后结果未知；请核对现场，再明确决定是否重新执行。" };
+      if (!uncertain && this.config.sessionApprovals?.allows(toolUse.name, toolUse.input, decision)) {
+        decision = { effect: "allow", reason: "Session approval" };
+      }
       if (decision.effect === "ask" && this.#taskApproved && !uncertain && taskApprovalEligible(toolUse.name, toolUse.input, checker.mode, decision)) decision = { effect: "allow", reason: "Explicit approval for this task" };
 
       if (decision.effect === "deny") {
@@ -726,6 +772,7 @@ export class Agent {
           this.#signal,
         ), this.#signal); } finally { finishWaiting(); this.metrics.end(approval, this.#signal.aborted ? "cancelled" : response === undefined ? "failed" : "completed", response ? { decision: response } : {}); }
         if (!response || response === "deny") {
+          if (response === "deny") this.#declined.add(approvalKey);
           executions.set(toolUse.id, {
             toolId: toolUse.id,
             toolName: toolUse.name,
@@ -734,6 +781,7 @@ export class Agent {
           });
           continue;
         }
+        if (response === "allowSession" && !uncertain) this.config.sessionApprovals?.grant(toolUse.name, toolUse.input, decision);
         if (response === "allowAlways") {
           checker.allowAlways(toolUse.name, toolUse.input);
         }
@@ -741,6 +789,7 @@ export class Agent {
         // allow / allowAlways 都落到正常执行路径
       }
 
+      if (this.config.trackDelivery && !this.isReadOnlyTool(toolUse)) await this.#delivery.initialize();
       this.#executedIds.add(toolUse.id);
       executor.submit(toolUse.id, toolUse.name, toolUse.input);
     }
@@ -828,7 +877,7 @@ export class Agent {
     args: Record<string, unknown>,
     context: HookContext,
   ): Promise<{ output: string; isError: boolean } | undefined> {
-    if (explicitReadOnly(this.#delivery.goal)) return { output: "只读任务未执行外部 Hook 操作。", isError: true };
+    if (this.#delivery.readOnlyInspection) return { output: "只读任务未执行外部 Hook 操作。", isError: true };
     const decision = this.#checker.check(toolName, "command", args);
     if (decision.effect === "deny") return { output: `Permission denied: ${decision.reason}`, isError: true };
     if (decision.effect === "allow") return undefined;

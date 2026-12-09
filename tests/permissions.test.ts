@@ -173,6 +173,24 @@ describe("permissions: pure decision layers", () => {
     expect(isSafeCommand("echo $(whoami)")).toBe(false);
   });
 
+  it("accepts dot-prefixed workspace names and validates the path actually used by search tools", () => {
+    const workDir = mkdtempSync(join(tmpdir(), "qicode-project-path-"));
+    const sandbox = new PathSandbox(workDir);
+    expect(sandbox.resolve("..cache/new.txt")).toBe(join(sandbox.resolve("."), "..cache", "new.txt"));
+    const checker = new PermissionChecker(workDir, "bypassPermissions");
+    for (const name of ["Grep", "Glob"]) {
+      expect(checker.check(name, "read", { file_path: "ok", path: ".." }).effect).toBe("deny");
+    }
+    expect(checker.check("Bash", "command", { command: "cat ../sample.txt" }).effect).toBe("deny");
+  });
+
+  it.runIf(process.platform === "win32")("rejects ambiguous Windows file names before resolving them", () => {
+    const sandbox = new PathSandbox(process.cwd());
+    for (const path of ["C:relative.txt", "notes.txt:metadata", "folder/CON.txt", "file."]) {
+      expect(sandbox.check(path)?.effect, path).toBe("deny");
+    }
+  });
+
   it("enforces traversal and symlink boundaries", () => {
     const workDir = mkdtempSync(join(tmpdir(), "qicode-sandbox-"));
     const outside = process.cwd();

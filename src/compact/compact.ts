@@ -39,6 +39,35 @@ export class AutoCompactTrackingState {
   lastCompactedTokens: number | undefined;
 }
 
+// A conversation survives many short-lived Agent instances. Never reuse a
+// token baseline after restoring history or changing the provider or budget.
+export interface ConversationUsage {
+  key: string;
+  generation: number;
+  anchor: UsageAnchor | null;
+  tracking: AutoCompactTrackingState;
+}
+const usageByConversation = new WeakMap<Conversation, ConversationUsage>();
+
+function usageKey(config: Provider["config"], budget: EffectiveBudget): string {
+  return JSON.stringify([config.protocol, config.base_url, config.model, budget.contextWindow, budget.maxOutput]);
+}
+
+export function conversationUsage(conversation: Conversation, config: Provider["config"], budget: EffectiveBudget): ConversationUsage {
+  const key = usageKey(config, budget);
+  const previous = usageByConversation.get(conversation);
+  const generation = conversation.contextGeneration;
+  if (previous?.key === key && previous.generation === generation) return previous;
+  const state = { key, generation, anchor: null, tracking: new AutoCompactTrackingState() };
+  usageByConversation.set(conversation, state);
+  return state;
+}
+
+export function currentUsageAnchor(conversation: Conversation, config: Provider["config"], budget: EffectiveBudget): UsageAnchor | null {
+  const state = usageByConversation.get(conversation);
+  return state?.generation === conversation.contextGeneration && state.key === usageKey(config, budget) ? state.anchor : null;
+}
+
 export function computeCompactThreshold(
   contextWindow: number,
   maxOutput: number,
@@ -107,7 +136,7 @@ export async function doCompact(
     status = "skipped";
     return {
       compacted: false,
-      message: `Compaction skipped: only ${keepStart} message(s) can be summarized safely.`,
+      message: `已跳过压缩，可安全摘要的历史仅有 ${keepStart} 条，原对话保留。`,
     };
   }
 
@@ -124,7 +153,7 @@ export async function doCompact(
 
   return {
     compacted: true,
-    message: `Compacted ${toSummarize.length} messages into a ${summary.length}-character summary; kept ${toKeep.length} recent messages.`,
+    message: `已将 ${toSummarize.length} 条历史消息压缩为 ${summary.length} 字摘要，保留最近 ${toKeep.length} 条。`,
     summary,
     keptMessageCount: toKeep.length,
     boundary: {
@@ -180,7 +209,7 @@ export async function manageContext(
     if (signal?.aborted) throw error;
     tracking.consecutiveFailures += 1;
     const message = error instanceof Error ? error.message : String(error);
-    return { compacted: false, message: `Auto-compact failed: ${message}` };
+    return { compacted: false, message: `自动压缩失败，已保留原对话：${message}` };
   }
 }
 

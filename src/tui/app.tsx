@@ -2,7 +2,7 @@ import { Box, Text, useApp, useWindowSize } from "ink";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_EXECUTION, ApprovalClock, awaitWithSignal, type ExecutionSettings, type ModelCapabilities } from "../agent/execution.js";
 import { currentModelQuestion, explicitMemoryRequest, isChangeInspection } from "../agent/task-intent.js";
-import { taskApprovalEligible } from "../permissions/task-approval.js";
+import { SessionApprovals, taskApprovalEligible } from "../permissions/task-approval.js";
 import { resolveBudget } from "../agent/budgets.js";
 import { endpointIdentity, formatMetrics, listMetrics, loadMetrics, recordMetrics, type RunMetrics } from "../metrics/run-metrics.js";
 import { applyBudget, toolOutputBudget } from "../toolresult/budget.js";
@@ -10,7 +10,7 @@ import { ContentReplacementState } from "../toolresult/state.js";
 import { auxiliaryProvider } from "../metrics/provider.js";
 import { ApprovalQueue } from "./approval-queue.js";
 import { runSession, SessionPersistenceError } from "../session/run-session.js";
-import { estimateMessages, forceCompact } from "../compact/compact.js";
+import { calibratedContextTokens, currentUsageAnchor, forceCompact } from "../compact/compact.js";
 import { inspectSession, mergeRestoredContext, sessionCatalog, sessionState, updateSessionState } from "../session/catalog.js";
 import { ChoiceDialog, type Choice } from "./choice-dialog.js";
 import { defaultPreferences, loadPreferences, preferencesPath, providerKey, savePreferences, validatePreferences, type UiPreferences } from "./preferences.js";
@@ -181,10 +181,12 @@ function AppContent({
     argsSummary: string;
     reason: string;
     allowTask: boolean;
+    sessionScope: "edits" | "check" | undefined;
   } | null>(null);
   const permissionResolveRef = useRef<((action: PermissionAction) => void) | null>(null);
   const permissionSequenceRef = useRef(0);
   const permissionQueueRef = useRef(new ApprovalQueue());
+  const sessionApprovals = useRef(new SessionApprovals());
   const [inputTokens, setInputTokens] = useState<number>();
   const [outputTokens, setOutputTokens] = useState<number>();
   const [contextOverhead, setContextOverhead] = useState(0);
@@ -445,6 +447,7 @@ function AppContent({
     }
     if (key.tab && key.shift) {
       const cycle: PermissionMode[] = ["default", "acceptEdits", "plan", "bypassPermissions"];
+      sessionApprovals.current.clear();
       setMode((previous) => cycle[(cycle.indexOf(previous) + 1) % cycle.length]!);
       return true;
     }
@@ -499,7 +502,11 @@ function AppContent({
     return () => clearInterval(timer);
   }, [panel?.title, workDir]);
 
-  if (!selectedConfig) {
+  const displayBudget = selectedConfig && resolveBudget(selectedConfig.model, modelCapabilities, executionSettings, {}, selectedConfig.base_url);
+  const anchor = selectedConfig && displayBudget ? currentUsageAnchor(conversationRef.current, selectedConfig, displayBudget) : null;
+  const historyTokens = useMemo(() => calibratedContextTokens(messages, anchor, contextOverhead), [messages, anchor, contextOverhead]);
+
+  if (!selectedConfig || !displayBudget) {
     return (
       <Box flexDirection="column">
         <Header version={VERSION} model="选择模型" workDir={workDir} columns={columns} rows={rows} />
@@ -811,6 +818,7 @@ function AppContent({
     toolName: string,
     args: Record<string, unknown>,
     decision: Decision,
+    grants?: SessionApprovals,
   ): Promise<PermissionAction> {
     return permissionQueueRef.current.request(controller.signal, (finish) => {
         permissionResolveRef.current = finish;
@@ -820,6 +828,7 @@ function AppContent({
         argsSummary: [args.command, args.file_path, args.pattern, args.path].find((value): value is string => typeof value === "string") ?? JSON.stringify(args, null, 2),
         reason: decision.reason,
         allowTask: taskApprovalEligible(toolName, args, mode, decision),
+        sessionScope: grants?.scope(toolName, args, decision),
         });
     }, () => { permissionResolveRef.current = null; setPermissionRequest(null); });
   }
@@ -832,7 +841,13 @@ function AppContent({
   function handlePermissionCommand(args: string): void {
     const modes: PermissionMode[] = ["default", "acceptEdits", "plan", "bypassPermissions"];
     const parts = args.split(/\s+/).filter(Boolean);
+    if (parts[0] === "reset") {
+      sessionApprovals.current.clear();
+      setCompactNotice("已清除本会话的临时授权，权限模式不变。");
+      return;
+    }
     if (parts[0] === "mode" && parts[1] !== undefined && (modes as string[]).includes(parts[1])) {
+      sessionApprovals.current.clear();
       setMode(parts[1] as PermissionMode);
       setCompactNotice(`Permission mode -> ${parts[1]}`);
       return;
@@ -842,7 +857,7 @@ function AppContent({
       return;
     }
     setCompactNotice(
-      `Permission mode: ${mode}\nChange with shift+tab, or /permission mode <${modes.join("|")}>`,
+      `Permission mode: ${mode}\nShift+Tab 或 /permission mode <${modes.join("|")}> 切换权限，/permission reset 清除临时授权`,
     );
   }
 
@@ -935,6 +950,7 @@ function AppContent({
     injectDurableContext(conversation, workDir);
     conversationRef.current = conversation;
     recoveryStateRef.current = new RecoveryState();
+    sessionApprovals.current.clear();
     sessionIdRef.current = newSessionId();
     memoryCursorRef.current = 0;
     try {
@@ -962,6 +978,7 @@ function AppContent({
     const reminder = buildPlanModeReentryReminder(planPath, planFileExists(planPath));
     if (reminder) conversationRef.current.addSystemReminder(reminder);
     setMessages(conversationRef.current.getMessages());
+    sessionApprovals.current.clear();
     setMode("plan");
     setCompactNotice("Plan mode enabled.");
   }
@@ -1169,6 +1186,7 @@ function AppContent({
       }));
       const events = runSession({
         userGoal: rawText,
+        sessionApprovals: sessionApprovals.current,
         metrics,
         budget: { ...budget, execution: { ...budget.execution, taskTimeoutMs: Math.max(1, budget.execution.taskTimeoutMs - metrics.summary().observedMs) } },
         approvalClock,
@@ -1211,7 +1229,7 @@ function AppContent({
         },
         ...(fileHistoryRef.current === null ? {} : { fileHistory: fileHistoryRef.current }),
         onPermissionRequest: (toolName, args, decision, signal) =>
-          requestToolPermission({ signal: signal ?? controller.signal }, toolName, args, decision),
+          requestToolPermission({ signal: signal ?? controller.signal }, toolName, args, decision, sessionApprovals.current),
       });
 
       for await (const event of events) {
@@ -1221,9 +1239,9 @@ function AppContent({
         } else if (event.type === "compact") {
           if (event.boundary !== undefined) {
             saveCompactBoundary(workDir, sessionIdRef.current, event.boundary);
+            setMessages(conversationRef.current.getMessages());
           }
-          setMessages(conversationRef.current.getMessages());
-          setCompactNotice(`${event.message}\n当前上下文估算：${estimateMessages(conversationRef.current.getMessages())} tokens；较早历史摘要化，近期消息保留。`);
+          setCompactNotice(event.message);
         } else if (event.type === "stream_text") {
           setStreamingText((current) => current + event.text);
           setStatus("streaming");
@@ -1479,6 +1497,7 @@ function AppContent({
       saveCurrentDraft();
       conversationRef.current = conversation;
       recoveryStateRef.current = new RecoveryState();
+      sessionApprovals.current.clear();
       sessionIdRef.current = targetSessionId;
       let historyWarning = "";
       try {
@@ -1520,9 +1539,11 @@ function AppContent({
                 argsSummary={permissionRequest.argsSummary}
                 reason={permissionRequest.reason}
                 allowTask={permissionRequest.allowTask}
+                sessionScope={permissionRequest.sessionScope}
                 columns={columns}
                 maxHeight={Math.max(6, rows - 4)}
                 onComplete={(action) => {
+                  if (action === "allowSession") setCompactNotice((permissionRequest.sessionScope === "edits" ? "本会话已允许项目文件编辑" : "本会话已允许这条检查命令") + "，/permission reset 可撤销。");
                   if (action === "allowTask") setCompactNotice("本次任务已授权编辑和普通命令；任务结束失效，Esc 可随时取消。");
                   permissionResolveRef.current?.(action);
                   permissionResolveRef.current = null;
@@ -1601,8 +1622,8 @@ function AppContent({
                 columns={columns}
                 busy={busy}
                 teamCount={teammateStates.length}
-                contextTokens={estimateMessages(messages) + contextOverhead + Math.ceil(streamingText.length / 3.5)}
-                contextWindow={resolveBudget(selectedConfig.model, modelCapabilities, {}, {}, selectedConfig.base_url).contextWindow}
+                contextTokens={historyTokens + Math.ceil(streamingText.length / 3.5)}
+                contextWindow={displayBudget.contextWindow}
                 budgetSource={resolveBudget(selectedConfig.model, modelCapabilities, {}, {}, selectedConfig.base_url).source}
                 highContrast={preferences.highContrast}
                 {...(inputTokens === undefined ? {} : { inputTokens })}
