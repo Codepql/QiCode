@@ -8,7 +8,7 @@ export interface MetricFields {
   requestId?: string; attempt?: number; purpose?: "main" | "compaction" | "auxiliary"; toolName?: string; toolId?: string;
   inputEstimate?: number; beforeTokens?: number; afterTokens?: number; source?: string;
   trigger?: string; keptMessages?: number; summaryChars?: number;
-  decision?: "allow" | "deny" | "allowAlways" | "allowTask";
+  decision?: "allow" | "deny" | "allowAlways" | "allowTask" | "allowSession";
 }
 export interface MetricUsage { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number }
 export interface ReadEvidence { path: string; version: string; startLine: number; endLine: number; totalLines: number; toolId: string; kind: "new" | "repeat" | "overlap" | "changed" }

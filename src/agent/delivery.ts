@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ToolResult } from "../tools/types.js";
 import type { RunMetrics } from "../metrics/run-metrics.js";
 import { workspaceState } from "./workspace-state.js";
@@ -19,12 +19,19 @@ export class TaskDelivery {
   private unknownEffects = false;
   private successfulTools = 0;
   private reminded = false;
+  private initialized = false;
+  private readonly failedEdits = new Set<string>();
   private observed: Map<string, string> | undefined;
   private initialDirtyFiles: string[] = [];
   private lastFailedRevision: number | undefined;
   constructor(public goal: string, private readonly workDir: string, private readonly planMode: boolean, private readonly metrics?: RunMetrics) {}
   get readOnlyInspection(): boolean { return isChangeInspection(this.goal); }
-  async initialize(): Promise<void> { if (this.readOnlyInspection) return; this.observed = await this.scan("initial"); this.initialDirtyFiles = [...this.observed?.keys() ?? []]; }
+  async initialize(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+    this.observed = await this.scan("initial");
+    this.initialDirtyFiles = [...this.observed?.keys() ?? []];
+  }
   async observe(directlyEdited: Set<string>): Promise<void> {
     if (!this.observed) return;
     const current = await this.scan("batch"); if (!current) return;
@@ -44,15 +51,26 @@ export class TaskDelivery {
   }
   get actionRequested(): boolean {
     return !this.readOnlyInspection && !this.planMode && !/只解释|只规划|先规划|不要修改|仅分析|explain|plan only/i.test(this.goal)
-      && /修复|实现|修改|新增|添加|检查|fix\b|implement\b|update\b|add\b|build\b/i.test(this.goal);
+      && /修复|实现|修改|新增|添加|检查|重构|删除|\b(?:fix|implement|edit|update|add|build)\b/i.test(this.goal);
+  }
+  private get missingEdit(): boolean {
+    return this.actionRequested && !this.revision
+      && /^(?:请|帮我|请帮我|直接|继续|开始)?\s*(?:修复(?!方案|建议)|修改|新增|添加|重构|删除|实现(?!原理|方式|过程)|fix\b|implement\b|edit\b)/im.test(this.goal);
   }
   record(name: string, args: Record<string, unknown>, result: ToolResult): void {
     this.toolCount++;
     if (result.metadata?.status === "unknown") { this.denied = true; this.unknownEffects = true; }
     if (!result.isError) this.successfulTools++;
-    if (/Permission denied|Rejected by Hook|not available/.test(result.output)) this.denied = true;
-    if (!result.isError && (name === "EditFile" || name === "WriteFile")) {
-      this.revision++; this.changedFiles.add(result.metadata?.filePath ?? String(args.file_path));
+    if (result.isError && /Permission denied|Rejected by Hook|not available/.test(result.output)) this.denied = true;
+    if (name === "EditFile" || name === "WriteFile") {
+      const path = resolve(this.workDir, String(args.file_path));
+      if (result.isError) {
+        if (!this.readOnlyInspection) this.failedEdits.add(path);
+      } else {
+        this.failedEdits.delete(path);
+        this.revision++;
+        this.changedFiles.add(result.metadata?.filePath ?? String(args.file_path));
+      }
     }
     if (name === "Bash" && (args.purpose === "verification" || verificationCommandKind(String(args.command)))) {
       const code = result.metadata?.exitCode;
@@ -63,7 +81,16 @@ export class TaskDelivery {
     }
   }
   async continuation(): Promise<string | undefined> {
-    if (!this.actionRequested || this.reminded || this.denied) return;
+    if (this.reminded || this.denied || this.planMode || this.readOnlyInspection) return;
+    if (this.failedEdits.size) {
+      this.reminded = true;
+      return "仍有文件编辑失败。请根据对应工具错误修正后再试，遵守用户限制，不重复相同的失败操作。无法处理时说明未完成的文件和原因。";
+    }
+    if (!this.actionRequested) return;
+    if (this.missingEdit && this.toolCount && this.successfulTools) {
+      this.reminded = true;
+      return "当前只取得了工具执行记录，尚未确认用户要求的文件改动。请核对目标并完成必要修改，若无需修改或无法确认，说明依据，不要为了留下记录制造无关改动。";
+    }
     const latest = this.verifications.at(-1);
     const lowRiskEdit = /文案|错别字|标点|提示词|注释|copy edit|typo/i.test(this.goal)
       && !/权限|存储|执行链路|接口|数据迁移|安全|permission|persistence|migration/i.test(this.goal);
@@ -79,10 +106,22 @@ export class TaskDelivery {
   }
   report(forced?: DeliveryStatus): DeliveryReport {
     const latest = this.verifications.at(-1);
-    const status = forced ?? (this.denied || this.actionRequested && !this.toolCount ? "blocked" : this.toolCount > 0 && !this.successfulTools ? "failed" : latest?.status === "failed" ? "failed"
-      : this.revision && (latest?.status !== "passed" || latest.revision !== this.revision) ? "unverified" : "completed");
-    const labels: Record<DeliveryStatus, string> = { completed: "执行已结束；业务目标仍需核对实际结果", unverified: "已修改，但尚未取得最新改动的验证通过记录", failed: "验证失败，仍有未解决问题", blocked: "执行或验证受阻，未宣称完成", cancelled: "任务已取消，已生效的修改保留", budget_exhausted: "执行预算已用尽，可核对现场后继续" };
-    return { status, changedFiles: [...this.changedFiles], initialDirtyFiles: [...this.initialDirtyFiles], verifications: [...this.verifications], message: this.readOnlyInspection && status === "completed" ? "改动查看结束" : labels[status], successfulTools: this.successfulTools, unknownEffects: this.unknownEffects };
+    let status: DeliveryStatus = "completed";
+    if (forced) status = forced;
+    else if (this.denied || this.actionRequested && !this.toolCount || latest?.status === "blocked") status = "blocked";
+    else if (this.failedEdits.size || this.toolCount > 0 && !this.successfulTools || latest?.status === "failed") status = "failed";
+    else if (this.missingEdit) status = "blocked";
+    else if (this.revision && (latest?.status !== "passed" || latest.revision !== this.revision)) status = "unverified";
+    const labels: Record<DeliveryStatus, string> = {
+      completed: this.readOnlyInspection ? (/更改区|改动|变更|diff|changes/i.test(this.goal) ? "改动查看结束" : "只读分析结束") : "执行已结束；业务目标仍需核对实际结果",
+      unverified: "已修改，但尚未取得最新改动的验证通过记录",
+      failed: this.failedEdits.size ? "仍有 " + this.failedEdits.size + " 个文件编辑失败，任务未完成"
+        : latest?.status === "failed" ? "验证失败，仍有未解决问题" : "执行失败，任务未完成",
+      blocked: this.missingEdit && !this.denied ? "未确认所请求的文件改动，已暂停后续任务" : "执行或验证受阻，未宣称完成",
+      cancelled: "任务已取消，已生效的修改保留",
+      budget_exhausted: "执行预算已用尽，可核对现场后继续",
+    };
+    return { status, changedFiles: [...this.changedFiles], initialDirtyFiles: [...this.initialDirtyFiles], verifications: [...this.verifications], message: labels[status], successfulTools: this.successfulTools, unknownEffects: this.unknownEffects };
   }
 }
 

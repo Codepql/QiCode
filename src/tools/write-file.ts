@@ -1,10 +1,11 @@
+import { PathSandbox } from "../fs/workspace-path.js";
 import { mkdir, readFile } from "node:fs/promises";
 import { changeSummary } from "./edit-diff.js";
-import { dirname, resolve } from "node:path";
+import { dirname } from "node:path";
 import { WriteFileDescription } from "./descriptions.js";
 import { strArg, type Tool, type ToolContext, type ToolResult } from "./types.js";
 import { atomicWriteFile } from "../fs/atomic-write.js";
-import { assertFileVersion, canonicalFilePath, contentHash, fileHash, withFileLock } from "../fs/file-access.js";
+import { assertFileVersion, contentHash, fileHash, withFileLock } from "../fs/file-access.js";
 
 export class WriteFileTool implements Tool {
   readonly name = "WriteFile";
@@ -35,10 +36,11 @@ export class WriteFileTool implements Tool {
       return { output: "错误：content 必须是字符串", isError: true };
     }
 
-    const absolutePath = resolve(ctx.workDir, filePath);
     try {
-      const target = canonicalFilePath(absolutePath);
+      const sandbox = ctx.pathSandbox ?? new PathSandbox(ctx.workDir);
+      const target = sandbox.resolve(filePath);
       return await withFileLock(target, async () => {
+      sandbox.resolve(target);
       const expected = fileHash(target);
       if (ctx.fileVersions !== undefined && expected !== null && !ctx.fileVersions.has(target)) {
         return { output: "错误：覆盖前必须先使用 ReadFile 读取文件", isError: true };
@@ -48,15 +50,16 @@ export class WriteFileTool implements Tool {
       const diff = changeSummary(before, content);
       await mkdir(dirname(target), { recursive: true });
       if (ctx.abortSignal?.aborted) throw new Error("File operation cancelled");
+      sandbox.resolve(target);
       assertFileVersion(target, expected);
       ctx.fileHistory?.trackEdit(target, contentHash(content));
-      atomicWriteFile(target, content, () => assertFileVersion(target, expected));
+      atomicWriteFile(target, content, () => { sandbox.resolve(target); assertFileVersion(target, expected); });
       ctx.fileVersions?.set(target, contentHash(content));
       ctx.fileHistory?.recordWrite(target);
       return {
         output: `文件已写入：${filePath}（${content.split("\n").length} 行）\n${diff.diff}`,
         isError: false,
-        metadata: { filePath: absolutePath, ...diff, status: "completed" },
+        metadata: { filePath: target, ...diff, status: "completed" },
       };
       }, ctx.abortSignal);
     } catch (error) {

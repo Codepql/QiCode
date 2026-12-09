@@ -1,7 +1,11 @@
-import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ReadFileTool } from "../../src/tools/read-file.js";
+import { EditFileTool } from "../../src/tools/edit-file.js";
+import { WriteFileTool } from "../../src/tools/write-file.js";
+import { GrepTool } from "../../src/tools/grep.js";
 import { GlobTool } from "../../src/tools/glob.js";
 
 const tempDirs: string[] = [];
@@ -33,6 +37,26 @@ describe("GlobTool", () => {
     );
 
     expect(result).toEqual({ output: "src/newer.ts\nsrc/older.ts", isError: false });
+  });
+
+  it("confines explicit bases, static patterns and recursive discovery", async () => {
+    const workDir = await createTempDir();
+    const other = await createTempDir();
+    await writeFile(join(other, "sample.txt"), "fixture");
+    await symlink(other, join(workDir, "linked"), process.platform === "win32" ? "junction" : "dir");
+    await symlink(join(other, "absent"), join(workDir, "dangling"), process.platform === "win32" ? "junction" : "dir");
+    const glob = new GlobTool();
+    expect((await new WriteFileTool().execute({ file_path: "dangling/note.txt", content: "text" }, { workDir })).isError).toBe(true);
+    for (const args of [{ pattern: "*.txt", path: other }, { pattern: "../*.txt" },
+      { pattern: "linked/*.txt" }, { pattern: "linked/sample.txt" }]) {
+      expect((await glob.execute(args, { workDir })).isError).toBe(true);
+    }
+    const ctx = { workDir };
+    expect((await new ReadFileTool().execute({ file_path: "linked/sample.txt" }, ctx)).isError).toBe(true);
+    expect((await new EditFileTool().execute({ file_path: "linked/sample.txt", old_string: "fixture", new_string: "updated" }, ctx)).isError).toBe(true);
+    expect((await new WriteFileTool().execute({ file_path: "linked/new.txt", content: "text" }, ctx)).isError).toBe(true);
+    expect((await new GrepTool().execute({ path: "linked", pattern: "fixture" }, ctx)).isError).toBe(true);
+    expect(await glob.execute({ pattern: "**/*.txt" }, { workDir })).toEqual({ output: "No files matched the pattern.", isError: false });
   });
 
   it("skips dependency and build directories", async () => {

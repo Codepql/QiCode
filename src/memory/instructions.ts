@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { isWithinRoot } from "../fs/workspace-path.js";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const MAX_INCLUDE_DEPTH = 5;
@@ -158,8 +159,7 @@ function canonicalPath(path: string): string {
 }
 
 function isWithin(path: string, root: string): boolean {
-  const pathFromRoot = relative(root, path);
-  return pathFromRoot === "" || (!pathFromRoot.startsWith("..") && !isAbsolute(pathFromRoot));
+  return isWithinRoot(root, path);
 }
 
 function readText(path: string): string | undefined {
@@ -172,7 +172,7 @@ function readText(path: string): string | undefined {
 
 function displayPath(path: string, workDir: string): string {
   const fromWorkDir = relative(workDir, path);
-  return fromWorkDir === "" || (!fromWorkDir.startsWith("..") && !isAbsolute(fromWorkDir))
+  return isWithinRoot(workDir, path)
     ? fromWorkDir || basename(path)
     : path;
 }

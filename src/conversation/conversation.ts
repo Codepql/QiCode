@@ -70,6 +70,7 @@ export class Conversation {
     ].filter((section) => section !== "");
     if (sections.length === 0) return;
 
+    this.#contextGeneration++;
     this.#messages.unshift({
       role: "user",
       content: [{

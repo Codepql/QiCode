@@ -1,10 +1,11 @@
+import { PathSandbox } from "../fs/workspace-path.js";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { EditFileDescription } from "./descriptions.js";
 import { boolArg, strArg, type Tool, type ToolContext, type ToolResult } from "./types.js";
 import { atomicWriteFile } from "../fs/atomic-write.js";
 import { changeSummary, preciseReplace } from "./edit-diff.js";
-import { assertFileVersion, canonicalFilePath, contentHash, withFileLock } from "../fs/file-access.js";
+import { assertFileVersion, contentHash, withFileLock } from "../fs/file-access.js";
 
 export class EditFileTool implements Tool {
   readonly name = "EditFile";
@@ -44,16 +45,14 @@ export class EditFileTool implements Tool {
       return { output: "错误：old_string 和 new_string 不能相同", isError: true };
     }
 
-    const absolutePath = resolve(ctx.workDir, filePath);
-    if (ctx.readFiles && !ctx.readFiles.has(absolutePath)) {
-      return {
-        output: `错误：编辑前必须先使用 ReadFile 读取文件：${filePath}`,
-        isError: true,
-      };
-    }
     try {
-      const target = canonicalFilePath(absolutePath);
+      const sandbox = ctx.pathSandbox ?? new PathSandbox(ctx.workDir);
+      const target = sandbox.resolve(filePath);
+      if (ctx.readFiles && !ctx.readFiles.has(target) && !ctx.readFiles.has(resolve(ctx.workDir, filePath))) {
+        return { output: `错误：编辑前必须先使用 ReadFile 读取文件：${filePath}`, isError: true };
+      }
       return await withFileLock(target, async () => {
+      sandbox.resolve(target);
       if (ctx.fileVersions !== undefined) {
         if (!ctx.fileVersions.has(target)) {
           return { output: "错误：编辑前必须先使用 ReadFile 读取文件", isError: true };
@@ -66,9 +65,10 @@ export class EditFileTool implements Tool {
       const { content: updated, count } = preciseReplace(content, oldString, newString, replaceAll);
       const diff = changeSummary(content, updated);
       if (ctx.abortSignal?.aborted) throw new Error("File operation cancelled");
+      sandbox.resolve(target);
       assertFileVersion(target, expected);
       ctx.fileHistory?.trackEdit(target, contentHash(updated));
-      atomicWriteFile(target, updated, () => assertFileVersion(target, expected));
+      atomicWriteFile(target, updated, () => { sandbox.resolve(target); assertFileVersion(target, expected); });
       ctx.fileVersions?.set(target, contentHash(updated));
       ctx.fileHistory?.recordWrite(target);
       return {
@@ -76,7 +76,7 @@ export class EditFileTool implements Tool {
           ? `文件已编辑：${filePath}（替换 ${count} 处）\n${diff.diff}`
           : `文件已编辑：${filePath}\n${diff.diff}`,
         isError: false,
-        metadata: { filePath: absolutePath, ...diff, status: "completed" },
+        metadata: { filePath: target, ...diff, status: "completed" },
       };
       }, ctx.abortSignal);
     } catch (error) {

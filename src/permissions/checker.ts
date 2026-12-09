@@ -2,14 +2,11 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
-  basename,
   dirname,
-  isAbsolute,
   join,
   relative,
   resolve,
@@ -17,10 +14,12 @@ import {
 import { dump, load } from "js-yaml";
 import { getPlanPath } from "../prompt/plan-mode.js";
 import type { ToolCategory } from "../tools/types.js";
+import { PathSandbox } from "../fs/workspace-path.js";
+export { PathSandbox } from "../fs/workspace-path.js";
 import { readOnlyGitCommand } from "./git-readonly.js";
 
 export type DecisionEffect = "allow" | "deny" | "ask";
-export type PermissionResponse = "allow" | "deny" | "allowAlways" | "allowTask";
+export type PermissionResponse = "allow" | "deny" | "allowAlways" | "allowTask" | "allowSession";
 
 export type PermissionMode =
   | "default"
@@ -196,67 +195,6 @@ export function detectDangerous(command: string): string {
   return "";
 }
 
-// ---- 文件路径沙箱：限定文件类工具的目标路径范围 ----
-
-/**
- * 把目标路径规整为真实路径：目标不存在时，沿最近存在的祖先做 realpath，
- * 再拼回叶子路径——既允许创建新文件，又维持符号链接安全边界。
- */
-function realPathOf(target: string): string {
-  let current = target;
-  const suffix: string[] = [];
-  while (!existsSync(current)) {
-    const parent = dirname(current);
-    if (parent === current) break;
-    suffix.unshift(basename(current));
-    current = parent;
-  }
-  let real = current;
-  try {
-    real = realpathSync(current);
-  } catch {
-    // 保留规范化绝对路径
-  }
-  return suffix.length === 0 ? real : join(real, ...suffix);
-}
-
-/**
- * 路径沙箱：只允许项目根与其子树内的路径。
- * 用「逻辑路径 -> 绝对路径 -> 真实路径」三层校验，阻止 ../ 穿越、前缀碰撞和符号链接逃逸。
- * check() 返回 null 表示放行，返回 Decision 表示拒绝；空路径不伪造结论。
- */
-export class PathSandbox {
-  readonly #projectDir: string;
-  readonly #roots: string[];
-
-  constructor(projectDir: string) {
-    this.#projectDir = projectDir;
-    this.#roots = [];
-    this.addRoot(projectDir);
-  }
-
-  /** 追加一个允许根目录（会先解析成真实路径）。 */
-  addRoot(root: string): void {
-    this.#roots.push(realPathOf(root));
-  }
-
-  check(filePath: string): Decision | null {
-    if (filePath.trim() === "") return null;
-    const absolute = resolve(this.#projectDir, filePath);
-    const real = realPathOf(absolute);
-    for (const root of this.#roots) {
-      const rel = relative(root, real);
-      if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
-        return null;
-      }
-    }
-    return {
-      effect: "deny",
-      reason: `Path ${filePath} is outside allowed directories`,
-    };
-  }
-}
-
 // ---- 规则引擎：三级 YAML 规则 + 会话/永久放行 ----
 
 type RuleEffect = "allow" | "deny";
@@ -360,6 +298,7 @@ export class PermissionChecker {
   readonly mode: PermissionMode;
   planFilePath = "";
   readonly #sandbox: PathSandbox;
+  get pathSandbox(): PathSandbox { return this.#sandbox; }
   readonly #ruleEngine: RuleEngine;
   readonly #workDir: string;
   readonly #sessionAllowed = new Set<string>();
@@ -406,7 +345,7 @@ export class PermissionChecker {
     }
 
     // Layer 4: 路径沙箱（仅文件类工具；路径参数为空时跳过，交后续层）。
-    const filePath = String(args.file_path ?? args.path ?? "");
+    const filePath = String((toolName === "Glob" || toolName === "Grep") ? (args.path ?? ".") : (args.file_path ?? args.path ?? ""));
     if ((category === "read" || category === "write") && filePath !== "") {
       const sandboxDecision = this.#sandbox.check(filePath);
       if (sandboxDecision !== null) return sandboxDecision;
@@ -414,8 +353,26 @@ export class PermissionChecker {
 
     // Every explicit deny wins over automatic, session, permanent and plan allowances.
     const ruleEffect = this.#ruleEngine.evaluate(toolName, content);
-    const safeCommand = category === "command" && isSafeCommand(content);
-    if (ruleEffect === "deny" || safeCommand && content.includes("&&") && content.split("&&").some((part) => this.#ruleEngine.evaluate(toolName, part.trim()) === "deny")) return { effect: "deny", reason: "Permission rule: deny" };
+    const recognizedCommand = category === "command" && isSafeCommand(content);
+    let safeCommand = recognizedCommand;
+    if (recognizedCommand) {
+      for (const part of content.split("&&")) {
+        const [verb, ...args] = part.trim().split(/\s+/);
+        if (!["ls", "dir", "cat", "head", "tail", "wc", "type"].includes(verb!)) continue;
+        for (const operand of args) {
+          if (/^-[la]+$/.test(operand) && verb === "ls") continue;
+          // Only plain file operands are eligible for automatic approval.
+          // Quoting, switches and shell expansion require ordinary shell authorization.
+          if (!/^[\p{L}\p{N}_.\/\\:-]+$/u.test(operand) || operand.startsWith("-")) {
+            safeCommand = false;
+            continue;
+          }
+          const outside = this.#sandbox.check(operand);
+          if (outside) return outside;
+        }
+      }
+    }
+    if (ruleEffect === "deny" || recognizedCommand && content.includes("&&") && content.split("&&").some((part) => this.#ruleEngine.evaluate(toolName, part.trim()) === "deny")) return { effect: "deny", reason: "Permission rule: deny" };
 
     if (this.mode === "plan" && (toolName === "WriteFile" || toolName === "EditFile")
       && this.#isPlanFilePath(String(args.file_path ?? ""))) {
@@ -443,10 +400,10 @@ export class PermissionChecker {
   #isPlanFilePath(filePath: string): boolean {
     if (filePath === "") return false;
     const target = resolve(this.#workDir, filePath);
-    const plan = resolve(this.#workDir, getPlanPath(this.#workDir));
-    return process.platform === "win32"
-      ? target.toLowerCase() === plan.toLowerCase()
-      : target === plan;
+    const plan = resolve(getPlanPath(this.#workDir));
+    if (relative(plan, target) !== "") return false;
+    const expected = getPlanPath(this.#sandbox.resolve("."));
+    return relative(expected, this.#sandbox.resolve(filePath)) === "";
   }
   /**
    * 第 04 章兼容入口：保留两档时代的布尔语义，避免 Agent 在核心流水线接入前断裂。

@@ -1,3 +1,4 @@
+import { PathSandbox } from "../fs/workspace-path.js";
 import fg from "fast-glob";
 import { stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -30,11 +31,22 @@ export class GlobTool implements Tool {
     const pattern = strArg(args, "pattern");
     if (!pattern) return { output: "Error: pattern is required", isError: true };
 
-    const basePath = resolve(ctx.workDir, strArg(args, "path", "."));
     try {
+      const sandbox = ctx.pathSandbox ?? new PathSandbox(ctx.workDir);
+      const basePath = sandbox.resolve(strArg(args, "path", "."));
+      for (const task of fg.generateTasks(pattern)) {
+        for (const candidate of task.positive) {
+          if (/^(?:[\\/]|[a-z]:)/i.test(candidate) || candidate.split(/[\\/]/).includes("..")) {
+            return { output: "Glob 模式必须相对于搜索目录，目录请填入 path。", isError: true };
+          }
+          if (!task.dynamic) sandbox.resolve(resolve(basePath, candidate));
+        }
+        sandbox.resolve(resolve(basePath, task.base));
+      }
       const matches = await fg(pattern, {
         cwd: basePath,
         dot: false,
+        followSymbolicLinks: false,
         onlyFiles: true,
         unique: true,
         ignore: [...SKIP_DIRS].map((dir) => `**/${dir}/**`),
@@ -44,18 +56,19 @@ export class GlobTool implements Tool {
       const withMtime = await Promise.all(
         limited.map(async (match) => {
           try {
-            const info = await stat(join(basePath, match));
+            const info = await stat(sandbox.resolve(join(basePath, match)));
             return { match, mtimeMs: info.mtimeMs };
           } catch {
-            return { match, mtimeMs: 0 };
+            return undefined;
           }
         }),
       );
-      withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs || a.match.localeCompare(b.match));
+      const ordered = withMtime.filter((item) => item !== undefined);
+      ordered.sort((a, b) => b.mtimeMs - a.mtimeMs || a.match.localeCompare(b.match));
       return {
-        output: withMtime.length === 0
+        output: ordered.length === 0
           ? "No files matched the pattern."
-          : withMtime.map(({ match }) => match.replaceAll("\\", "/")).join("\n"),
+          : ordered.map(({ match }) => match.replaceAll("\\", "/")).join("\n"),
         isError: false,
       };
     } catch (error) {

@@ -1,8 +1,8 @@
+import { PathSandbox } from "../fs/workspace-path.js";
 import { readFile, stat } from "node:fs/promises";
-import { resolve } from "node:path";
 import { intArg, strArg, type Tool, type ToolContext, type ToolResult } from "./types.js";
 import { ReadFileDescription } from "./descriptions.js";
-import { canonicalFilePath, contentHash } from "../fs/file-access.js";
+import { contentHash } from "../fs/file-access.js";
 
 export class ReadFileTool implements Tool {
   readonly name = "ReadFile";
@@ -31,9 +31,8 @@ export class ReadFileTool implements Tool {
 
     const offset = Math.max(0, intArg(args, "offset", 0));
     const limit = Math.max(0, intArg(args, "limit", 2000));
-    const absolutePath = resolve(ctx.workDir, filePath);
-
     try {
+      const absolutePath = (ctx.pathSandbox ?? new PathSandbox(ctx.workDir)).resolve(filePath);
       if (ctx.abortSignal?.aborted) return { output: "读取已取消", isError: true };
       const info = await stat(absolutePath);
       if (info.isDirectory()) {
@@ -46,7 +45,7 @@ export class ReadFileTool implements Tool {
 
       const content = await readFile(absolutePath, "utf8");
       const version = contentHash(content);
-      ctx.fileVersions?.set(canonicalFilePath(absolutePath), version);
+      ctx.fileVersions?.set(absolutePath, version);
       if (ctx.abortSignal?.aborted) return { output: "读取已取消", isError: true };
       const allLines = content.split("\n");
       const lines = allLines.slice(offset, offset + limit);

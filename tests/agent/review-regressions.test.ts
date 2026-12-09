@@ -44,6 +44,9 @@ describe("pre-commit review regressions", () => {
   });
 
   it.each([
+    { goal: "查看一下现在的代码，看一下有哪些可以优化的", commands: ["node task.js", "pnpm test"], executed: [] },
+    { goal: "先别动代码", commands: ["node task.js", "pnpm test"], executed: [] },
+    { goal: "查看更改区", commands: ['git status --short && echo "---" && git log --oneline -5', "git diff && node task.js"], executed: ['git status --short && echo "---" && git log --oneline -5'] },
     { goal: "请只读审查，可以运行测试", commands: ["pnpm test", "pnpm run build"], executed: ["pnpm test"] },
     { goal: "修改文案，不运行测试，但允许构建", commands: ["pnpm exec vitest run", "pnpm run build"], executed: ["pnpm run build"] },
     { goal: "请只读审查，不运行测试，但运行类型检查", commands: ["node --test", "pnpm typecheck"], executed: ["pnpm typecheck"] },
@@ -133,6 +136,35 @@ describe("pre-commit review regressions", () => {
     delivery.record("Bash", { command: "pnpm test", purpose: "verification" }, { output: "failed", isError: true, metadata: { exitCode: 1 } });
     expect(delivery.repairRounds).toBe(2);
   });
+  it("reuses real input usage across prompts and clears it on history replacement", async () => {
+    const conversation = new Conversation();
+    const workDir = mkdtempSync(join(tmpdir(), "qicode-cross-turn-"));
+    let summaries = 0;
+    const provider: Provider = { config: { name: "fake", model: "fake", protocol: "openai", api_key: "", base_url: "http://unused", thinking: false }, async *stream(request) {
+      if (request.systemPrompt.startsWith("You summarize")) summaries++;
+      else yield { type: "usage", inputTokens: 25000 };
+      yield { type: "text_delta", text: "done" };
+      yield { type: "done" };
+    } };
+    const turn = async () => {
+      conversation.addUserMessage("继续");
+      const agent = new Agent({ provider, conversation, workDir, registry: new ToolRegistry(), checker: new PermissionChecker(workDir), systemPrompt: "offline", trackDelivery: true });
+      for await (const _ of agent.run()) { /* consume */ }
+      expect(agent.metrics.summary().spans.some((span) => span.kind === "workspace_scan")).toBe(false);
+    };
+    for (let i = 0; i < 10; i++) conversation.addUserMessage("history ".repeat(100));
+    await turn();
+    expect(summaries).toBe(0);
+    await turn();
+    expect(summaries).toBe(1);
+    conversation.restoreMessages(conversation.getMessages());
+    await turn();
+    expect(summaries).toBe(1);
+    provider.config.model = "another";
+    await turn();
+    expect(summaries).toBe(1);
+  });
+
   it("preserves Anthropic input usage when output-only usage arrives later", async () => {
     let main = 0; let summaries = 0;
     const provider: Provider = { config: { name: "fake", model: "fake", protocol: "anthropic", api_key: "unused", base_url: "http://unused", thinking: false }, async *stream(request) {
