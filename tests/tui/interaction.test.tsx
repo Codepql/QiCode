@@ -177,7 +177,7 @@ describe("first-phase terminal interactions", () => {
     view.stdin.write("\u0014"); view.stdin.write("\u001b[Z");
     view.stdin.write("\u001b[200~\r\u001b[201~"); await tick();
     expect(view.lastFrame()).not.toContain("团队任务");
-    expect(view.lastFrame()).toContain("default");
+    expect(view.lastFrame()).toContain("默认");
     view.stdin.write("\u001b"); await new Promise((resolve) => setTimeout(resolve, 80));
     for (let i = 0; i < 30 && !view.lastFrame()?.includes("2.txt"); i++) await tick();
     expect(view.lastFrame()).toContain("2.txt");

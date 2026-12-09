@@ -84,7 +84,7 @@ export function InputBox({ disabled = false, columns, maxRows = 8, maxSuggestion
     if (!inputRef.current) return;
     const position = measureElement(inputRef.current);
     setOrigin((previous) => previous.x === position.x && previous.y === position.y ? previous : { x: position.x, y: position.y });
-  });
+  }, [metrics.width, metrics.height, metrics.hasMeasured, width, rows.length, visibleHeight, top, compact, disabled]);
   // Ink commits this ref in useInsertionEffect; set it during render rather than
   // in a later layout effect (which would leave the IME one keystroke behind).
   setCursorPosition(disabled || !metrics.hasMeasured ? undefined : {

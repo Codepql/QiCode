@@ -10,7 +10,7 @@ import { ContentReplacementState } from "../toolresult/state.js";
 import { auxiliaryProvider } from "../metrics/provider.js";
 import { ApprovalQueue } from "./approval-queue.js";
 import { runSession, SessionPersistenceError } from "../session/run-session.js";
-import { calibratedContextTokens, currentUsageAnchor, forceCompact } from "../compact/compact.js";
+import { calibratedContextTokens, CHARS_PER_TOKEN, currentUsageAnchor, forceCompact } from "../compact/compact.js";
 import { inspectSession, mergeRestoredContext, sessionCatalog, sessionState, updateSessionState } from "../session/catalog.js";
 import { ChoiceDialog, type Choice } from "./choice-dialog.js";
 import { defaultPreferences, loadPreferences, preferencesPath, providerKey, savePreferences, validatePreferences, type UiPreferences } from "./preferences.js";
@@ -504,12 +504,13 @@ function AppContent({
 
   const displayBudget = selectedConfig && resolveBudget(selectedConfig.model, modelCapabilities, executionSettings, {}, selectedConfig.base_url);
   const anchor = selectedConfig && displayBudget ? currentUsageAnchor(conversationRef.current, selectedConfig, displayBudget) : null;
-  const historyTokens = useMemo(() => calibratedContextTokens(messages, anchor, contextOverhead), [messages, anchor, contextOverhead]);
+  const generation = conversationRef.current.contextGeneration;
+  const historyTokens = useMemo(() => calibratedContextTokens(messages, anchor, contextOverhead, generation), [messages, anchor, contextOverhead, generation]);
 
   if (!selectedConfig || !displayBudget) {
     return (
       <Box flexDirection="column">
-        <Header version={VERSION} model="选择模型" workDir={workDir} columns={columns} rows={rows} />
+        <Header version={VERSION} model="选择模型" workDir={workDir} columns={columns} rows={rows} highContrast={preferences.highContrast} />
         <ProviderSelect providers={providers} onSelect={setSelectedConfig} />
       </Box>
     );
@@ -1523,12 +1524,12 @@ function AppContent({
   return (
     <Box flexDirection="column">
       {tooSmall && <Box flexDirection="column" width={Math.max(1, columns - 1)} height={Math.max(1, rows - 1)} overflow="hidden">
-        <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} />
+        <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} highContrast={preferences.highContrast} />
         <Text color="yellow" wrap="truncate-end">终端至少需要 40×10；草稿已保留。{exitHint || "Ctrl+C 取消/两次退出"}</Text>
       </Box>}
       <Box flexDirection="column" {...(tooSmall ? { height: 0, overflow: "hidden" as const } : {})}>
         <TerminalFrame columns={columns} rows={rows}
-          header={permissionRequest !== null || teamsDialogOpen || noticeExpanded || panel ? null : <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} />}
+          header={permissionRequest !== null || teamsDialogOpen || noticeExpanded || panel ? null : <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} highContrast={preferences.highContrast} />}
           footer={<>
             {!permissionRequest && !teamsDialogOpen && !panel && busy && rows >= 16 && <Activity active={busy} label={status === "waiting" ? "等待模型" : iteration === undefined ? "接收回复" : `执行第 ${iteration} 轮`} startedAt={startedAt} />}
             <NoticePanel notices={[errorMessage && `错误：${errorMessage}`, exitHint, pendingModel ? `待切换模型：${pendingModel.model} · /model cancel 撤销` : "", modelSwitchBusy ? "正在初始化模型…" : "", compactNotice, hookNotice && `Hook configuration: ${hookNotice}`, agentNotice && `Agent configuration: ${agentNotice}`, mcpNotice]} columns={columns} maxHeight={Math.max(2, Math.floor(rows / 3))} active={!tooSmall && !permissionRequest && !teamsDialogOpen && !panel} onExpandedChange={setNoticeExpanded} />
@@ -1608,28 +1609,28 @@ function AppContent({
                 onDequeue={(restore) => recoverInput(steering, restore)}
                 onDequeueNext={(restore) => recoverInput(next, restore)}
               />
-              {(steering.length > 0 || next.length > 0) && !panel && !permissionRequest && !teamsDialogOpen && !noticeExpanded && <Text dimColor wrap="truncate-end">{[
+              {(steering.length > 0 || next.length > 0) && !panel && !permissionRequest && !teamsDialogOpen && !noticeExpanded && <Text dimColor={!preferences.highContrast} wrap="truncate-end">{[
                 steering.length ? `当前补充 ${steering.length} · Alt+Q 取回` : "",
                 next.length ? `下一任务 ${next.length}${!busy && queueReady.current !== sessionId ? "（暂停）" : ""} · Alt+U 取回` : "",
               ].filter(Boolean).join("  │  ")}</Text>}
-              {rows >= 16 && !preferences.compact && !panel && !permissionRequest && !teamsDialogOpen && !noticeExpanded && (steering.length > 0 || next.length > 0) && <Text dimColor wrap="truncate-end">{[
+              {rows >= 16 && !preferences.compact && !panel && !permissionRequest && !teamsDialogOpen && !noticeExpanded && (steering.length > 0 || next.length > 0) && <Text dimColor={!preferences.highContrast} wrap="truncate-end">{[
                 steering.at(-1) && `最新补充：${sanitizeTerminalText(steering.at(-1)!.text.slice(0, 60)).replace(/\s+/g, " ")}`,
                 next[0] && `待开始：${sanitizeTerminalText(next[0].text.slice(0, 60)).replace(/\s+/g, " ")}`,
               ].filter(Boolean).join("  │  ")}</Text>}
-              {references.length > 0 && !panel && <Text dimColor wrap="truncate-end">引用：{references.map((file, index) => `${index + 1}:${file.path}`).join(" · ")} · /files remove 序号</Text>}
+              {references.length > 0 && !panel && <Text dimColor={!preferences.highContrast} wrap="truncate-end">引用：{references.map((file, index) => `${index + 1}:${file.path}`).join(" · ")} · /files remove 序号</Text>}
               <StatusBar
                 mode={mode}
                 columns={columns}
                 busy={busy}
                 teamCount={teammateStates.length}
-                contextTokens={historyTokens + Math.ceil(streamingText.length / 3.5)}
+                contextTokens={historyTokens + Math.ceil(streamingText.length / CHARS_PER_TOKEN)}
                 contextWindow={displayBudget.contextWindow}
-                budgetSource={resolveBudget(selectedConfig.model, modelCapabilities, {}, {}, selectedConfig.base_url).source}
+                budgetSource={displayBudget.source}
                 highContrast={preferences.highContrast}
                 {...(inputTokens === undefined ? {} : { inputTokens })}
                 {...(outputTokens === undefined ? {} : { outputTokens })}
               />
-              {rows >= 16 && !preferences.compact && !permissionRequest && !teamsDialogOpen && !noticeExpanded && !panel && <Text dimColor wrap="truncate-end">{busy ? "Enter 补充 · Alt+J 排入下一任务" : "Enter 发送"} · Ctrl+J 换行 · {preferences.bindings.tasks.replace("alt+", "Alt+")} 任务 · /hotkeys 帮助</Text>}
+              {rows >= 16 && !preferences.compact && !permissionRequest && !teamsDialogOpen && !noticeExpanded && !panel && <Text dimColor={!preferences.highContrast} wrap="truncate-end">{busy ? "Enter 补充 · Alt+J 排入下一任务" : "Enter 发送"} · Ctrl+J 换行 · {preferences.bindings.tasks.replace("alt+", "Alt+")} 任务 · /hotkeys 帮助</Text>}
             </Box>
           </>}>
           {(height) => panel && !permissionRequest && !teamsDialogOpen && !tooSmall ? <ChoiceDialog key={panel.title} title={panel.title} items={panel.title === "任务面板" ? taskItems : panel.items} columns={columns} maxHeight={height} onClose={() => { panelRequest.current++; setPanel(null); }} onSelect={panel.select} {...(panel.cancel ? { onAction: (id: string) => panel.cancel?.(id) } : {})} {...(panel.hint ? { hint: panel.hint } : {})} previewOnEnter={panel.title === "任务面板"} />

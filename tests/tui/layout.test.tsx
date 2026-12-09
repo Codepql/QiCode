@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import type { ConversationMessage } from "../../src/conversation/types.js";
+import { Conversation } from "../../src/conversation/conversation.js";
 import { ChatView } from "../../src/tui/chat-view.js";
 import { Activity } from "../../src/tui/activity.js";
 import { Header } from "../../src/tui/header.js";
@@ -44,6 +45,23 @@ describe("TUI layout", () => {
     expect(view.lastFrame()).not.toContain("secret thought");
   });
 
+  it("reuses the transcript layout while streaming and reflows it on resize", () => {
+    const messages: ConversationMessage[] = [{ role: "user", content: [{ type: "text", text: "history" }] }];
+    const view = render(<ChatView messages={messages} columns={80} streamingText="first" />);
+    const visibleText = vi.spyOn(Conversation, "visibleText");
+    try {
+      view.rerender(<ChatView messages={messages} columns={80} streamingText="second" />);
+      expect(view.lastFrame()).toContain("second");
+      expect(visibleText).not.toHaveBeenCalled();
+      view.rerender(<ChatView messages={messages} columns={40} streamingText="second" />);
+      expect(visibleText).toHaveBeenCalledWith(messages[0]);
+      expect(view.lastFrame()).toContain("history");
+    } finally {
+      visibleText.mockRestore();
+      view.unmount();
+    }
+  });
+
   it("renders completed assistant Markdown instead of showing source markers", () => {
     const messages: ConversationMessage[] = [{ role: "assistant", content: [
       {
@@ -64,9 +82,20 @@ describe("TUI layout", () => {
   });
 
   it("shows unknown usage as dashes", () => {
-    const view = render(<StatusBar mode="default" />);
-    expect(view.lastFrame()).toContain("default");
-    expect(view.lastFrame()).toContain("-");
+    const view = render(<StatusBar mode="default" columns={80} />);
+    expect(view.lastFrame()).toContain("默认");
+    expect(view.lastFrame()).toContain("累计 ↑- ↓-");
+    expect(view.lastFrame()?.match(/↑/g)).toHaveLength(1);
+    view.unmount();
+  });
+
+  it("shows the effective budget source on wide terminals and usage percent on narrow ones", () => {
+    const props = { mode: "default", contextTokens: 250, contextWindow: 1000, budgetSource: "override" } as const;
+    const view = render(<StatusBar {...props} columns={100} />);
+    expect(view.lastFrame()).toContain("(覆盖)");
+    view.rerender(<StatusBar {...props} columns={45} />);
+    expect(view.lastFrame()).toContain("上下文 25%");
+    view.unmount();
   });
 
   it("shows the active agent iteration in the activity label", () => {

@@ -1,7 +1,7 @@
 import { Box, Text, useWindowSize } from "ink";
 import { useMemo, useRef, useState } from "react";
 import type { ConversationMessage } from "../conversation/types.js";
-import { findAnchor, layoutChat, type ActiveTool, type ChatLine } from "./chat-layout.js";
+import { appendLiveOutput, findAnchor, layoutHistory, type ActiveTool, type ChatLine } from "./chat-layout.js";
 import { useRoutedInput } from "./input-router.js";
 import { theme } from "./theme.js";
 import { readToolLogPage, toolLogPageBytes, type ToolLogPage } from "./tool-log-page.js";
@@ -26,11 +26,14 @@ export function ChatView({ messages, streamingText = "", activeTools = [], maxHe
   const [selected, setSelected] = useState<string>();
   const [opened, setOpened] = useState<{ id: string; page?: ToolLogPage; notice?: string }>();
   const logRequest = useRef(0);
-  const results = useMemo(() => new Map(messages.flatMap((message) => message.content).flatMap((block) => block.type === "tool_result" ? [[block.toolUseId, block] as const] : [])), [messages]);
   const openedId = opened?.id;
   const page = opened?.page;
   const hint = page ? `日志 ${page.offset}–${Math.min(page.offset + toolLogPageBytes, page.total)} / ${page.total} 字节 · Alt+PgUp/PgDn 翻页` : opened?.notice;
-  const lines = useMemo(() => layoutChat(messages, streamingText, activeTools, width, toolPreview, openedId ? { id: openedId, ...(page ? { output: page.text } : {}), ...(hint ? { hint } : {}) } : undefined, selected), [messages, streamingText, activeTools, width, toolPreview, openedId, page, hint, selected]);
+  const history = useMemo(() => layoutHistory(messages, width, toolPreview,
+    openedId ? { id: openedId, ...(page ? { output: page.text } : {}), ...(hint ? { hint } : {}) } : undefined,
+    selected), [messages, width, toolPreview, openedId, page, hint, selected]);
+  const { results } = history;
+  const lines = useMemo(() => appendLiveOutput(history, streamingText, activeTools), [history, streamingText, activeTools]);
   const contentHeight = Math.max(1, height - (lines.length > height ? 1 : 0));
   const maxScroll = Math.max(0, lines.length - contentHeight);
   const [following, setFollowing] = useState(true);
@@ -111,7 +114,7 @@ export function ChatView({ messages, streamingText = "", activeTools = [], maxHe
       <Text dimColor wrap="truncate-end">描述需求、粘贴报错，或用 @ 引用文件。</Text>
       {height >= 8 && <Text dimColor wrap="truncate-end">/resume 会话 · /model 模型 · /settings 偏好</Text>}
     </Box>}
-    {lines.slice(top, top + contentHeight).map((line, index) => <Text key={index} wrap="truncate-end"
+    {lines.slice(top, top + contentHeight).map((line) => <Text key={`${line.id}:${line.offset}`} wrap="truncate-end"
       {...(line.kind === "user" ? { color: theme.accent, bold: true }
         : line.kind === "assistant" ? { color: theme.muted }
         : line.kind === "heading" ? { color: theme.accent, bold: true }
