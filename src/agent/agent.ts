@@ -116,6 +116,7 @@ export class Agent {
   readonly #readFiles = new Set<string>();
   readonly #fileVersions = new Map<string, string | null>();
   readonly #checker: PermissionChecker;
+  readonly #workspaceRoot: string;
   readonly #onPermissionRequest: AgentConfig["onPermissionRequest"];
   readonly #usage: ConversationUsage;
   readonly #recoveryState: RecoveryState;
@@ -138,6 +139,7 @@ export class Agent {
 
   constructor(private readonly config: AgentConfig) {
     this.#checker = config.checker;
+    this.#workspaceRoot = config.checker.pathSandbox.resolve(".");
     this.approvalClock = config.approvalClock ?? new ApprovalClock();
     this.#onPermissionRequest = config.onPermissionRequest;
     this.#recoveryState = config.recoveryState ?? new RecoveryState();
@@ -161,7 +163,7 @@ export class Agent {
         if (call) this.#uncertainOperations.add(JSON.stringify([call.name, call.input]));
       }
       if (block.type === "tool_result" && block.evidence) {
-        const path = resolve(config.workDir, block.evidence.path);
+        const path = resolve(this.#workspaceRoot, block.evidence.path);
         const previous = this.#readEvidence.get(path) ?? [];
         previous.push({ ...block.evidence, toolId: block.toolUseId, kind: "new" }); this.#readEvidence.set(path, previous);
         this.#recoveryState.recordFileRead(path, block.content, block.evidence);
@@ -591,7 +593,7 @@ export class Agent {
         ...(result.result.metadata.logPath ? { logPath: result.result.metadata.logPath } : {}),
       } } : {}),
       ...(result.result.metadata?.status === "unknown" ? { executionState: "unknown" as const } : {}),
-      ...(result.result.metadata?.read && result.result.metadata.filePath ? { evidence: { path: relative(this.config.workDir, result.result.metadata.filePath).replaceAll("\\", "/"), ...result.result.metadata.read } } : {}),
+      ...(result.result.metadata?.read && result.result.metadata.filePath ? { evidence: { path: this.readEvidencePath(result.result.metadata.filePath), ...result.result.metadata.read } } : {}),
     }));
     this.config.conversation.addToolResultsMessage(resultBlocks);
 
@@ -905,6 +907,10 @@ export class Agent {
     if (content.length > 0) this.config.conversation.addAssistantMessage(content);
   }
 
+  private readEvidencePath(filePath: string): string {
+    return relative(this.#workspaceRoot, filePath).replaceAll("\\", "/");
+  }
+
   private async recordReadFiles(
     toolUses: readonly ToolUseBlock[],
     results: readonly ToolExecution[],
@@ -917,15 +923,15 @@ export class Agent {
       const filePath = toolUse.input.file_path;
       if (typeof filePath !== "string" || filePath === "") continue;
       try {
-        const absolutePath = resolve(this.config.workDir, filePath);
         const result = results.find((result) => result.toolId === toolUse.id);
         if (result) {
+          const absolutePath = result.result.metadata?.filePath ?? resolve(this.#workspaceRoot, filePath);
           const read = result.result.metadata?.read;
           if (read) {
             const previous = this.#readEvidence.get(absolutePath) ?? [];
             const same = previous.filter((entry) => entry.version === read.version);
             const kind = previous.length && previous.at(-1)?.version !== read.version ? "changed" : same.some((entry) => entry.startLine <= read.startLine && entry.endLine >= read.endLine) ? "repeat" : same.some((entry) => entry.endLine >= read.startLine && entry.startLine <= read.endLine) ? "overlap" : "new";
-            const evidence: ReadEvidence = { path: relative(this.config.workDir, absolutePath).replaceAll("\\", "/"), ...read, toolId: toolUse.id, kind };
+            const evidence: ReadEvidence = { path: this.readEvidencePath(absolutePath), ...read, toolId: toolUse.id, kind };
             this.metrics.read(evidence); this.#readEvidence.set(absolutePath, [...(kind === "changed" ? [] : previous), evidence].slice(-128));
             if (this.#delivery.readOnlyInspection && kind === "repeat" && ++this.#repeatedReadCount === 3) {
               this.config.conversation.addSystemReminder("本次只读任务已经多次读取相同版本及范围。优先使用已有证据。若还缺关键事实，只查缺失的位置，否则交付结论并注明未覆盖部分。");
