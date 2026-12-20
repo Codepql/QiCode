@@ -6,6 +6,7 @@ import {
   CommandRegistry,
   createDefaultRegistry,
   parseCommand,
+  resolveCommand,
   registerModuleCommands,
   type Command,
 } from "../src/commands/commands.js";
@@ -50,6 +51,16 @@ describe("CommandRegistry", () => {
       name: "help",
       args: "compact details",
     });
+  });
+
+  it("resolves aliases and skill shorthand before applying task availability", () => {
+    const registry = createDefaultRegistry();
+    expect(resolveCommand("/MoDeL cancel", registry)?.command?.duringTask).toBe(true);
+    expect(resolveCommand("/r latest", registry)?.command?.duringTask).toBeFalsy();
+    expect(resolveCommand("/skill review auth", registry)).toMatchObject({ command: { name: "review" }, args: "auth" });
+    registry.register(command("skill"));
+    expect(resolveCommand("/skill review auth", registry)).toMatchObject({ command: { name: "skill" }, args: "review auth" });
+    expect(resolveCommand("plain text", registry)).toBeNull();
   });
 
   it("lets modules register commands and action handlers without replacing earlier entries", async () => {

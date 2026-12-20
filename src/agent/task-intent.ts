@@ -49,6 +49,14 @@ export function verificationProhibited(goal: string, kind?: VerificationKind): b
   return kind ? denied.has(kind) || denied.has("check") : denied.size > 0;
 }
 
+/** Carry only explicit restrictions into a bare continuation, never prior permissions. */
+export function continuationLimits(goal: string): string {
+  const { denied } = verificationRequests(goal);
+  const limits = explicitReadOnly(goal) ? ["只读分析"] : [];
+  for (const kind of denied) limits.push("不要运行" + (kind === "check" ? "验证" : kind));
+  return limits.join("\n");
+}
+
 export function verificationCommandKind(command: string): VerificationKind | undefined {
   const text = command.trim();
   if (/[;&|<>\r\n`$]/.test(text)) return;

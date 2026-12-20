@@ -58,6 +58,7 @@ export class TaskDelivery {
       && /^(?:请|帮我|请帮我|直接|继续|开始)?\s*(?:修复(?!方案|建议)|修改|新增|添加|重构|删除|实现(?!原理|方式|过程)|fix\b|implement\b|edit\b)/im.test(this.goal);
   }
   record(name: string, args: Record<string, unknown>, result: ToolResult): void {
+    if (name === "UpdatePlan") return;
     this.toolCount++;
     if (result.metadata?.status === "unknown") { this.denied = true; this.unknownEffects = true; }
     if (!result.isError) this.successfulTools++;

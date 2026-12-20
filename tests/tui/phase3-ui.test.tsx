@@ -35,6 +35,108 @@ function setup(failSecond = false, gate?: Promise<void>) {
 }
 
 describe("phase three UI", () => {
+  it("reopens the last plan offline and only supplies it to an explicit continuation", async () => {
+    const { workDir, requests, view, text } = setup();
+    const plan = [{ step: "定位入口", status: "completed" }, { step: "核对调用参数", status: "in_progress" }];
+    const append = (type: string, data: unknown) => saveMessage(workDir, "saved-plan", {
+      role: "system", timestamp: new Date().toISOString(), type, content: JSON.stringify(data),
+    });
+    append("run_start_v2", { version: 2, limits: "只读分析" });
+    append("messages_v2", { version: 2, start: 0, messages: [{ role: "user", content: [{ type: "text", text: "分析调用链" }] }] });
+    append("tool_outcome_v2", { id: "p", name: "UpdatePlan", result: { isError: false, output: "ok", metadata: { plan } } });
+    view.stdin.write("/resume saved-plan"); view.stdin.write("\r");
+    await wait(() => text().includes("上次计划"));
+    view.stdin.write("/tasks"); view.stdin.write("\r");
+    await wait(() => text().includes("任务面板") && text().includes("核对调用参数"));
+    expect(requests).toHaveLength(0);
+    view.stdin.write("\x1b");
+    await wait(() => !text().includes("任务面板"));
+    view.stdin.write("继续"); view.stdin.write("\r");
+    await wait(() => requests.length === 1);
+    expect(JSON.stringify(requests[0]!.request.messages)).toContain("核对调用参数");
+    expect(JSON.stringify(requests[0]!.request.messages)).toContain("只读分析");
+    await wait(() => text().includes("answer"));
+    view.stdin.write("解释另一个问题"); view.stdin.write("\r");
+    await wait(() => requests.length === 2);
+    expect(JSON.stringify(requests[1]!.request.messages)).not.toContain("上次模型记录的计划");
+  });
+
+  it("shows an active plan in the terminal and opens its checklist from the task panel", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "qicode-plan-ui-"));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const provider: Provider = { config: first, async *stream() {
+      if (++calls === 1) {
+        yield { type: "tool_call_complete", toolId: "plan-1", toolName: "UpdatePlan", arguments: { steps: [
+          { step: "查找调用点", status: "completed" },
+          { step: "核对异常处理", status: "in_progress" },
+          { step: "整理结果", status: "pending" },
+        ] } };
+      } else {
+        await gate;
+        yield { type: "text_delta", text: "answer" };
+      }
+      yield { type: "done" };
+    } };
+    const view = render(<App providers={[first]} workDir={workDir} runtimeFactory={async () => ({ provider, systemPrompt: "offline" })} />);
+    views.push(view);
+    const text = () => view.lastFrame() ?? "";
+    try {
+      view.stdin.write("定位异常路径"); view.stdin.write("\r");
+      await wait(() => calls === 2 && text().includes("计划 1/3") && text().includes("第 2 轮"));
+      view.stdin.write("/tasks"); view.stdin.write("\r");
+      await wait(() => text().includes("任务面板") && text().includes("核对异常处理"));
+      view.stdin.write("\t");
+      await wait(() => text().includes("已完成 查找调用点") && text().includes("待办 整理结果"));
+      expect(calls).toBe(2);
+    } finally { release(); }
+  });
+
+  it("finds commands in Chinese and opens a session picker without contacting the model", async () => {
+    const { view, text, requests } = setup();
+    view.stdin.write("/");
+    await wait(() => text().includes("/resume") && text().includes("/files"));
+    expect(text()).not.toContain("/clear");
+    view.stdin.write("恢复");
+    await wait(() => text().includes("/resume  恢复"));
+    view.stdin.write("\t");
+    await wait(() => text().includes("> /resume"));
+    view.stdin.write("\r");
+    await wait(() => text().includes("会话选择"));
+    expect(requests).toHaveLength(0);
+  });
+  it("keeps mistyped commands editable and out of steering, including in a small terminal", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { view, text, requests } = setup(false, gate);
+    try {
+      view.stdin.write("定位报错"); view.stdin.write("\r");
+      await wait(() => requests.length === 1);
+      await wait(() => text().includes("等待模型") && text().includes("第 1 轮"));
+      view.stdin.write("/bad-cmd 重要参数"); view.stdin.write("\r");
+      await wait(() => text().includes("未知命令") && text().includes("> /bad-cmd 重要参数"));
+      expect(text()).not.toContain("当前补充 1");
+      view.stdin.write("\x15");
+      view.stdin.write("/resume"); view.stdin.write("\r");
+      await wait(() => text().includes("暂不可用") && text().includes("> /resume"));
+      view.stdin.write("\x15");
+      view.stdin.write("保留这个任务"); view.stdin.write("\x1bj");
+      await wait(() => text().includes("下一任务 1"));
+      Object.defineProperty(view.stdout, "columns", { configurable: true, get: () => 40 });
+      Object.defineProperty(view.stdout, "rows", { configurable: true, get: () => 10 });
+      view.stdout.emit("resize");
+      view.stdin.write("/");
+      await wait(() => text().includes("/model") && text().includes("Esc 取消"));
+      await wait(() => text().includes("定位报错"));
+      expect(text()).toContain("下一任务 1");
+      expect(text()).not.toContain("/clear");
+      expect(text().split("\n").length).toBeLessThanOrEqual(9);
+      view.stdin.write("tasks"); view.stdin.write("\r");
+      await wait(() => text().includes("任务面板"));
+      expect(requests).toHaveLength(1);
+    } finally { release(); }
+  });
   it("clears an autosaved draft immediately when its prompt is accepted", async () => {
     const { view, text, workDir, requests } = setup();
     view.stdin.write("autosaved prompt"); await wait(() => text().includes("autosaved prompt"));

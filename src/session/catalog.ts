@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { Conversation } from "../conversation/conversation.js";
 import { atomicWriteFile } from "../fs/atomic-write.js";
 import { withFileLocksSync } from "../fs/file-access.js";
-import { getSessionFilePath, hasStructuredMessages, listSessions, loadSession, rebuildFromSession, saveMessage, type RestoredMessage, type SessionInfo } from "./session.js";
+import { getSessionFilePath, hasStructuredMessages, listSessions, readSessionLog, rebuildFromSession, saveMessage, type RestoredMessage, type SessionInfo } from "./session.js";
+import { latestProgress } from "./progress.js";
 
 interface SessionState { title?: string; draft?: string }
 export interface SessionCard extends SessionInfo { title: string; summary: string; project: string; warning?: string }
@@ -28,12 +29,8 @@ export function updateSessionState(workDir: string, id: string, patch: SessionSt
   if (patch.draft && !existsSync(getSessionFilePath(workDir, id))) saveMessage(workDir, id, { role: "system", type: "messages_v2", content: JSON.stringify({ version: 2, start: 0, messages: [] }), timestamp: new Date().toISOString() });
 }
 export function inspectSession(workDir: string, id: string) {
-  const raw = readFileSync(getSessionFilePath(workDir, id), "utf8");
-  let damaged = 0;
-  for (const line of raw.split("\n").filter((line) => line.trim())) {
-    try { JSON.parse(line); } catch { damaged++; }
-  }
-  const saved = loadSession(workDir, id); const messages = rebuildFromSession(saved);
+  const { saved, damaged } = readSessionLog(workDir, id);
+  const messages = rebuildFromSession(saved);
   if (!messages.length) {
     const emptyFrame = saved.some((entry) => {
       try { const frame = JSON.parse(entry.content) as Record<string, unknown>; return entry.type === "messages_v2" && frame.version === 2 && frame.start === 0 && Array.isArray(frame.messages) && frame.messages.length === 0; } catch { return false; }
@@ -42,7 +39,7 @@ export function inspectSession(workDir: string, id: string) {
     throw new Error("会话没有可恢复的消息，可能已经损坏");
   }
   const structured = hasStructuredMessages(saved);
-  return { messages, structured, warning: [damaged ? `跳过 ${damaged} 条损坏记录，恢复内容可能不完整` : "", !structured ? "旧会话仅保留文本，缺少完整工具现场" : ""].filter(Boolean).join("；") };
+  return { messages, structured, progress: structured ? latestProgress(saved) : undefined, warning: [damaged ? `跳过 ${damaged} 条损坏记录，恢复内容可能不完整` : "", !structured ? "旧会话仅保留文本，缺少完整工具现场" : ""].filter(Boolean).join("；") };
 }
 
 /** Refresh known context in place, preserving historical checkpoint indices. */

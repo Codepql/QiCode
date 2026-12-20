@@ -116,13 +116,20 @@ export function saveCompactBoundary(
 }
 
 export function loadSession(workDir: string, sessionId: string): SessionMessage[] {
+  return readSessionLog(workDir, sessionId).saved;
+}
+
+export function readSessionLog(workDir: string, sessionId: string): { saved: SessionMessage[]; damaged: number } {
   const path = getSessionFilePath(workDir, sessionId);
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .flatMap(parseSessionMessage)
-    .filter((message) => message.type === COMPACT_BOUNDARY || message.content.trim() !== "");
+  const saved: SessionMessage[] = [];
+  let damaged = 0;
+  if (existsSync(path)) for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    const message = parseSessionMessage(line)[0];
+    if (!message) damaged++;
+    else if (message.type === COMPACT_BOUNDARY || message.content.trim()) saved.push(message);
+  }
+  return { saved, damaged };
 }
 
 export function listSessions(workDir: string): SessionInfo[] {
@@ -216,7 +223,9 @@ function replayStructured(saved: readonly SessionMessage[]): RestoredMessage[] {
   const outcomes = new Map<string, ToolResultBlock | null>();
   let report = "";
   for (const entry of saved) {
-    if (entry.type === "messages_v2") {
+    if (entry.type === "run_start_v2") {
+      report = "";
+    } else if (entry.type === "messages_v2") {
       try {
         const frame: unknown = JSON.parse(entry.content);
         if (isRecord(frame) && frame.version === 2 && Number.isInteger(frame.start) && Number(frame.start) >= 0 && Number(frame.start) <= messages.length
@@ -242,7 +251,7 @@ function replayStructured(saved: readonly SessionMessage[]): RestoredMessage[] {
                 ...(exitCode === undefined ? {} : { exitCode }),
                 ...(logPath === undefined ? {} : { logPath }),
               } } : {}),
-              ...(metadata?.status === "unknown" ? { executionState: "unknown" as const } : {}),
+              ...(metadata?.status === "unknown" || metadata?.status === "not_executed" ? { executionState: metadata.status } : {}),
             });
           }
         }

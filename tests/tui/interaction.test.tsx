@@ -78,6 +78,19 @@ describe("first-phase terminal interactions", () => {
     expect(submit.mock.calls[0]?.[0]).toBe("/command-12 ");
   });
 
+  it("recalls typed commands as commands and pasted slash text as literal text", async () => {
+    const submit = vi.fn();
+    const view = render(<InputBox onSubmit={submit} />);
+    view.stdin.write("/status"); view.stdin.write("\r");
+    view.stdin.write("\x1b[200~/status\x1b[201~"); view.stdin.write("\r");
+    view.stdin.write("\x1b[A"); view.stdin.write("\r");
+    view.stdin.write("\x1b[A"); view.stdin.write("\x1b[A"); view.stdin.write("\r");
+    expect(submit.mock.calls).toEqual([false, true, true, false].map((literal) => ["/status", { literal }]));
+    view.stdin.write("\x1b[200~pasted\x1b[201~"); view.stdin.write("\x15");
+    view.stdin.write("/model"); view.stdin.write("\r");
+    expect(submit).toHaveBeenLastCalledWith("/model", { literal: false });
+  });
+
   it("isolates modal keys and pastes, restoring the original draft on close", async () => {
     const submit = vi.fn();
     const global = vi.fn();
@@ -177,7 +190,7 @@ describe("first-phase terminal interactions", () => {
     view.stdin.write("\u0014"); view.stdin.write("\u001b[Z");
     view.stdin.write("\u001b[200~\r\u001b[201~"); await tick();
     expect(view.lastFrame()).not.toContain("团队任务");
-    expect(view.lastFrame()).toContain("default");
+    expect(view.lastFrame()).toContain("默认");
     view.stdin.write("\u001b"); await new Promise((resolve) => setTimeout(resolve, 80));
     for (let i = 0; i < 30 && !view.lastFrame()?.includes("2.txt"); i++) await tick();
     expect(view.lastFrame()).toContain("2.txt");

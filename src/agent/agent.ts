@@ -5,17 +5,20 @@ import { RunMetrics, type ReadEvidence } from "../metrics/run-metrics.js";
 import { measuredProvider } from "../metrics/provider.js";
 import { discoverInstructions } from "../memory/instructions.js";
 import {
+  CHARS_PER_TOKEN,
   conversationUsage,
   estimateMessages,
   calibratedContextTokens,
   forceCompact,
   manageContext,
   type ConversationUsage,
+  type UsageAnchor,
 } from "../compact/compact.js";
 import { RecoveryState } from "../compact/recovery.js";
 import { Conversation } from "../conversation/conversation.js";
 import type {
   ConversationBlock,
+  ConversationMessage,
   ThinkingBlock,
   ToolResultBlock,
   ToolUseBlock,
@@ -38,13 +41,16 @@ import { ToolRegistry } from "../tools/registry.js";
 import type { ToolCategory, ToolResult, ToolContext } from "../tools/types.js";
 import { validateToolInput } from "../tools/validate.js";
 import { applyBudget, toolOutputBudget } from "../toolresult/budget.js";
-import { buildConversation } from "../toolresult/reconstruct.js";
+import { projectToolHistory, toolHistoryLimit } from "../toolresult/history.js";
 import { ContentReplacementState } from "../toolresult/state.js";
 import { buildActiveSkillsReminder } from "../skills/executor.js";
 import { BashTool } from "../tools/bash.js";
 import { ReadFileTool } from "../tools/read-file.js";
+import { UpdatePlanTool } from "../tools/update-plan.js";
+import { ReadCache } from "../tools/read-cache.js";
 import { GlobTool } from "../tools/glob.js";
 import { GrepTool } from "../tools/grep.js";
+import { searchKey } from "../tools/search-key.js";
 import { ToolSearchTool } from "../tools/tool-search.js";
 import { HookCommandActionExecutor, type HookCommandRequest } from "../hooks/command-action.js";
 import { HookEngine } from "../hooks/engine.js";
@@ -114,6 +120,7 @@ export class Agent {
   readonly effectiveBudget: EffectiveBudget;
   readonly #readEvidence = new Map<string, ReadEvidence[]>();
   readonly #readFiles = new Set<string>();
+  readonly #readCache = new ReadCache();
   readonly #fileVersions = new Map<string, string | null>();
   readonly #checker: PermissionChecker;
   readonly #workspaceRoot: string;
@@ -131,7 +138,9 @@ export class Agent {
   readonly #executedIds = new Set<string>();
   readonly #instructionPaths = new Set<string>();
   readonly #failureCounts = new Map<string, number>();
-  #repeatedReadCount = 0;
+  #repeatedLookupTurns = 0;
+  readonly #recentLookups = new Map<string, { digest: string; turn: number }>();
+  #lookupTurn = 0;
   readonly #uncertainOperations = new Set<string>();
   #taskApproved = false;
   readonly #declined = new Set<string>();
@@ -152,11 +161,12 @@ export class Agent {
     this.#usage = conversationUsage(config.conversation, config.provider.config, this.effectiveBudget);
     this.metrics = config.metrics ?? new RunMetrics({ model: config.provider.config.model, protocol: config.provider.config.protocol, contextWindow: this.effectiveBudget.contextWindow, maxOutput: this.effectiveBudget.maxOutput, budgetSource: this.effectiveBudget.source });
     this.#signal = config.abortSignal ?? new AbortController().signal;
-    const prompt = config.conversation.getMessages().filter((message) => message.role === "user" && !Conversation.visibleText(message).startsWith("<system-reminder>")).at(-1);
+    const history = config.conversation.getMessages();
+    const prompt = history.findLast((message) => message.role === "user" && Conversation.visibleText(message).trim() && !Conversation.visibleText(message).startsWith("<system-reminder>"));
     this.#delivery = new TaskDelivery(config.userGoal ?? (prompt ? Conversation.visibleText(prompt) : ""), config.workDir, config.checker.mode === "plan", this.metrics);
     for (const source of discoverInstructions(config.workDir)) this.#instructionPaths.add(source.path);
     const calls = new Map<string, ToolUseBlock>();
-    for (const message of config.conversation.getMessages()) for (const block of message.content) {
+    for (const message of history) for (const block of message.content) {
       if (block.type === "tool_use") { this.#executedIds.add(block.id); calls.set(block.id, block); }
       if (block.type === "tool_result" && block.executionState === "unknown") {
         const call = calls.get(block.toolUseId);
@@ -195,7 +205,7 @@ export class Agent {
       }
       yield { type: "loop_complete", stopReason: reason };
     }
-    finally { if (this.config.finishMetrics !== false) this.metrics.finish(); }
+    finally { this.#readCache.clear(); if (this.config.finishMetrics !== false) this.metrics.finish(); }
   }
 
   private async *runLoop(): AsyncGenerator<AgentEvent> {
@@ -203,7 +213,6 @@ export class Agent {
     const maxIterations = this.config.maxIterations ?? this.#settings.maxIterations;
     const checker = this.#checker;
     let consecutiveUnknownToolTurns = 0;
-    let contextRecoveryAttempted = false;
     let truncations = 0;
     this.#budget = new TaskBudget(this.#settings.taskTimeoutMs, this.config.abortSignal);
     this.#signal = this.#budget.signal;
@@ -226,28 +235,34 @@ export class Agent {
       yield { type: "iteration_start", iteration };
       const pendingSteering = this.config.takeSteering?.() ?? [];
       if (pendingSteering.length) await this.consumeSteering(pendingSteering);
+      const planPath = checker.mode === "plan" ? getPlanPath(this.config.workDir) : undefined;
+      const planReminder = planPath ? buildPlanModeReminder(planPath, planFileExists(planPath), iteration) : "";
+      await this.fireHook("turn_start");
+      await this.fireHook("pre_send");
+      const skillReminder = buildActiveSkillsReminder(this.#activeSkills);
+      const hookReminders = this.config.hookEngine?.drainNotifications() ?? [];
+      const transientReminders = this.config.transientReminders?.() ?? [];
+      const tools = toolDefinitions(this.config.registry, checker, this.#toolFilter);
+      const reminders = [planReminder, skillReminder, ...hookReminders, ...transientReminders,
+        ...(this.#delivery.readOnlyInspection ? [inspectionReminder(this.#delivery.goal)] : [])]
+        .filter(Boolean).map(Conversation.systemReminderMessage);
+      const overhead = Math.ceil((this.config.systemPrompt.length + JSON.stringify(tools).length) / CHARS_PER_TOKEN)
+        + estimateMessages(reminders);
+      const { contextWindow, maxOutput } = this.effectiveBudget;
+      const toolNames = tools.map((tool) => tool.name);
+      let history = this.prepareHistory(overhead);
       const compactResult = await manageContext(
-        this.config.conversation,
-        this.config.provider,
-        this.effectiveBudget.contextWindow,
-        this.effectiveBudget.maxOutput,
-        this.#usage.tracking,
-        this.#recoveryState,
-        this.config.registry.listTools().map((tool) => tool.name),
-        this.#usage.anchor,
-        this.#signal,
-        applyBudget(this.config.conversation.getMessages(), this.config.workDir, this.#replacementState, toolOutputBudget(this.effectiveBudget.contextWindow, this.effectiveBudget.maxOutput)),
-        this.metrics,
-        Math.ceil((this.config.systemPrompt.length + JSON.stringify(toolDefinitions(this.config.registry, checker, this.#toolFilter)).length) / 3.5),
-        this.#settings.requestIdleTimeoutMs,
+        this.config.conversation, this.config.provider, contextWindow, maxOutput,
+        this.#usage.tracking, this.#recoveryState, toolNames, this.requestAnchor(history),
+        this.#signal, history, this.metrics, overhead, this.#settings.requestIdleTimeoutMs,
       );
-      if (compactResult.compacted) this.recordCompaction();
-      if (compactResult.message !== "") {
-        yield {
-          type: "compact",
-          message: compactResult.message,
-          ...(compactResult.boundary === undefined ? {} : { boundary: compactResult.boundary }),
-        };
+      if (compactResult.compacted) {
+        this.recordCompaction(compactResult.projectedTokens, overhead);
+        history = this.prepareHistory(overhead);
+      }
+      if (compactResult.message) {
+        yield { type: "compact", message: compactResult.message,
+          ...(compactResult.boundary ? { boundary: compactResult.boundary } : {}) };
       }
       if (compactResult.blocked) {
         yield { type: "error", message: compactResult.message };
@@ -255,65 +270,40 @@ export class Agent {
         yield { type: "loop_complete", stopReason: "context_too_long" }; return;
       }
 
-      if (checker.mode === "plan") {
-        const planPath = getPlanPath(this.config.workDir);
-        this.config.conversation.addSystemReminder(
-          buildPlanModeReminder(
-            planPath,
-            planFileExists(planPath),
-            iteration,
-          ),
-        );
-      }
-      await this.fireHook("turn_start");
-      await this.fireHook("pre_send");
-      const skillReminder = buildActiveSkillsReminder(this.#activeSkills);
-      const hookReminders = this.config.hookEngine?.drainNotifications() ?? [];
-      const transientReminders = this.config.transientReminders?.() ?? [];
-      const response = createCollectedResponse();
-      const tools = toolDefinitions(this.config.registry, checker, this.#toolFilter);
-      const streamResult = yield* this.streamResponse(
-        response,
-        tools,
-        [skillReminder, ...hookReminders, ...transientReminders, ...(this.#delivery.readOnlyInspection ? [inspectionReminder(this.#delivery.goal)] : [])],
-      );
-
-      if (streamResult === "context_too_long") {
-        if (contextRecoveryAttempted) {
-          yield { type: "error", message: "Conversation context remains too long after recovery." };
-          yield { type: "loop_complete", stopReason: "context_too_long" };
-          return;
-        }
-        contextRecoveryAttempted = true;
-        try {
-          const result = await forceCompact(
-            this.config.conversation,
-            this.config.provider,
-            this.#recoveryState,
-            this.config.registry.listTools().map((tool) => tool.name),
-            this.#signal,
-            this.metrics,
-            this.effectiveBudget,
-            applyBudget(this.config.conversation.getMessages(), this.config.workDir, this.#replacementState, toolOutputBudget(this.effectiveBudget.contextWindow, this.effectiveBudget.maxOutput)),
-            "context-recovery",
-          );
-          if (result.compacted) this.recordCompaction();
-          yield {
-            type: "compact",
-            message: result.compacted ? `上下文超限，已压缩。${result.message}` : result.message,
-            ...(result.boundary === undefined ? {} : { boundary: result.boundary }),
-          };
-          if (!result.compacted) {
-            yield { type: "error", message: "Conversation context is too long and no history can be compacted." };
-            yield { type: "loop_complete", stopReason: "context_too_long" };
-            return;
+      let response = createCollectedResponse();
+      let streamResult = yield* this.streamResponse(response, tools, history, reminders, overhead);
+      if (streamResult === "context_too_long" && !this.#signal.aborted) {
+        // One recovery within this iteration. Do not re-fire hooks, drain notifications
+        // twice, or commit tool calls from a rejected response.
+        yield { type: "stream_reset" };
+        const shorter = projectToolHistory(history, 0, true);
+        if (estimateMessages(shorter) < estimateMessages(history)) {
+          history = shorter;
+          yield { type: "compact", message: "上下文超限，已缩短本次请求的工具输出，完整记录仍保留。" };
+        } else if (!compactResult.message) {
+          try {
+            const result = await forceCompact(
+              this.config.conversation, this.config.provider, this.#recoveryState, toolNames,
+              this.#signal, this.metrics, this.effectiveBudget, history, "context-recovery", overhead,
+            );
+            if (result.compacted) {
+              this.recordCompaction(result.projectedTokens, overhead);
+              history = this.prepareHistory(overhead);
+              yield { type: "compact", message: result.message, ...(result.boundary ? { boundary: result.boundary } : {}) };
+            } else history = [];
+          } catch (error) {
+            if (this.#signal.aborted) throw error;
+            yield { type: "error", message: `上下文恢复失败，已保留记录。\n${error instanceof Error ? error.message : String(error)}` };
+            yield { type: "loop_complete", stopReason: "context_too_long" }; return;
           }
-          continue;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          yield { type: "error", message: `Context recovery failed: ${message}` };
-          yield { type: "loop_complete", stopReason: "context_too_long" };
-          return;
+        } else history = [];
+        if (history.length) {
+          response = createCollectedResponse();
+          streamResult = yield* this.streamResponse(response, tools, history, reminders, overhead);
+        }
+        if (streamResult === "context_too_long") {
+          yield { type: "error", message: "上下文仍超出容量，已保留记录。请缩短输入或检查模型的上下文配置。" };
+          yield { type: "loop_complete", stopReason: "context_too_long" }; return;
         }
       }
 
@@ -404,6 +394,9 @@ export class Agent {
   }
 
   private async consumeSteering(messages: readonly (string | { goal: string; text: string })[]): Promise<void> {
+    this.#readCache.clear();
+    this.#repeatedLookupTurns = 0;
+    this.#recentLookups.clear();
     this.#declined.clear();
     const inspecting = this.#delivery.readOnlyInspection;
     for (const message of messages) {
@@ -413,32 +406,42 @@ export class Agent {
     if (inspecting && !this.#delivery.readOnlyInspection && this.config.trackDelivery && this.config.hookEngine?.mayHaveSideEffects()) await this.#delivery.initialize();
   }
 
-  private recordCompaction(): void {
+  private recordCompaction(projectedTokens: number | undefined, overhead: number): void {
     this.#usage.anchor = null;
     this.#usage.generation = this.config.conversation.contextGeneration;
     this.#usage.tracking.consecutiveFailures = 0;
-    this.#usage.tracking.lastCompactedTokens = estimateMessages(this.config.conversation.getMessages());
+    this.#usage.tracking.lastCompactedTokens = (projectedTokens ?? 0) + overhead;
+  }
+
+  private prepareHistory(overhead: number): ConversationMessage[] {
+    const { contextWindow, maxOutput } = this.effectiveBudget;
+    const messages = applyBudget(this.config.conversation.getMessages(), this.config.workDir,
+      this.#replacementState, toolOutputBudget(contextWindow, maxOutput));
+    return projectToolHistory(messages, toolHistoryLimit(contextWindow, maxOutput, overhead));
+  }
+
+  private requestAnchor(history: readonly ConversationMessage[]): UsageAnchor | null {
+    const anchor = this.#usage.anchor;
+    if (!anchor?.projectedTokens || anchor.anchorCount > history.length) return anchor;
+    // Earlier results may have been folded since the last billed request. Adjust
+    // only the projected prefix, leaving the provider's overhead calibration intact.
+    const change = estimateMessages(history.slice(0, anchor.anchorCount)) - anchor.projectedTokens;
+    const previous = Math.max(0, anchor.baselineTokens - (anchor.overheadTokens ?? 0));
+    const delta = change < 0 ? Math.ceil(change * Math.min(1, previous / anchor.projectedTokens)) : change;
+    return { ...anchor, baselineTokens: anchor.baselineTokens + delta };
   }
 
   private async *streamResponse(
     response: CollectedResponse,
     tools: ToolDefinition[],
-    reminders: readonly string[],
+    history: readonly ConversationMessage[],
+    reminders: readonly ConversationMessage[],
+    overheadTokens: number,
   ): AsyncGenerator<AgentEvent, "completed" | "failed" | "context_too_long"> {
-    const messages = this.config.conversation.getMessages();
-    const requestMessages = [
-      ...messages,
-      ...reminders
-        .filter((reminder) => reminder !== "")
-        .map((reminder) => Conversation.systemReminderMessage(reminder)),
-    ];
-    const apiConversation = buildConversation(
-      applyBudget(requestMessages, this.config.workDir, this.#replacementState, toolOutputBudget(this.effectiveBudget.contextWindow, this.effectiveBudget.maxOutput)),
-    );
-    const sentMessageCount = messages.length;
+    const sentMessageCount = history.length;
     const sentGeneration = this.config.conversation.contextGeneration;
-    const overheadTokens = Math.ceil((this.config.systemPrompt.length + JSON.stringify(tools).length) / 3.5) + estimateMessages(requestMessages.slice(sentMessageCount));
-    const estimatedInput = calibratedContextTokens(apiConversation.getMessages().slice(0, sentMessageCount), this.#usage.anchor, overheadTokens, this.config.conversation.contextGeneration);
+    const projectedTokens = estimateMessages(history);
+    const estimatedInput = calibratedContextTokens(history, this.requestAnchor(history), overheadTokens, sentGeneration);
     if (estimatedInput + this.effectiveBudget.maxOutput >= this.effectiveBudget.contextWindow) return "context_too_long";
     const requestId = randomUUID();
     for (let attempt = 0; ; attempt++) {
@@ -448,16 +451,16 @@ export class Agent {
       try {
         const stream = measuredProvider(this.config.provider, this.metrics, "main", requestId, attempt + 1, { controller: requestController, milliseconds: this.#settings.requestIdleTimeoutMs }).stream({
           maxOutputTokens: this.effectiveBudget.maxOutput,
-          systemPrompt: this.config.systemPrompt, messages: apiConversation.getMessages(),
+          systemPrompt: this.config.systemPrompt, messages: [...history, ...reminders],
           ...(tools.length === 0 ? {} : { tools }), signal,
         });
         for await (const event of stream) {
           if (event.type === "usage") {
             for (const key of ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as const) if (event[key] !== undefined && Number.isFinite(event[key]) && event[key]! >= 0) requestInput[key] = Math.max(requestInput[key] ?? 0, event[key]!);
             const total = (requestInput.inputTokens ?? 0) + (requestInput.cacheReadInputTokens ?? 0) + (requestInput.cacheCreationInputTokens ?? 0);
-            if (total > 0) this.#usage.anchor = { baselineTokens: total, anchorCount: sentMessageCount, overheadTokens, generation: sentGeneration };
+            if (total > 0) this.#usage.anchor = { baselineTokens: total, projectedTokens, anchorCount: sentMessageCount, overheadTokens, generation: sentGeneration };
           }
-          for (const agentEvent of this.recordEvent(response, event, sentMessageCount)) yield agentEvent;
+          for (const agentEvent of this.recordEvent(response, event)) yield agentEvent;
         }
         if (!response.terminal) throw new StreamProtocolError("模型流缺少正常终止事件");
         return "completed";
@@ -488,7 +491,6 @@ export class Agent {
   private recordEvent(
     response: CollectedResponse,
     event: StreamEvent,
-    sentMessageCount: number,
   ): AgentEvent[] {
     switch (event.type) {
       case "text_delta":
@@ -545,7 +547,7 @@ export class Agent {
 
   private isReadOnlyTool(call: ToolUseBlock): boolean {
     const implementation = this.config.registry.get(call.name)?.constructor;
-    return implementation === ReadFileTool || implementation === GlobTool || implementation === GrepTool || implementation === ToolSearchTool
+    return implementation === ReadFileTool || implementation === GlobTool || implementation === GrepTool || implementation === ToolSearchTool || implementation === UpdatePlanTool
       || implementation === BashTool && isReadOnlyGit(String(call.input.command ?? ""));
   }
 
@@ -554,23 +556,25 @@ export class Agent {
     checker: PermissionChecker,
   ): AsyncGenerator<AgentEvent> {
     const results: ToolExecution[] = [];
+    const instructions: string[] = [];
+    const calls = new Map(toolUses.map((call) => [call.id, call]));
     const hooks = this.config.hookEngine;
     const observeAfterHooks = this.config.trackDelivery && hooks?.mayHaveSideEffects("post_tool_use");
 
     for (const batch of createExecutionBatches(toolUses, this.config.registry)) {
-      const batchResults = yield* withEvents<AgentEvent, ToolExecution[]>((emit) => this.executeBatch(batch, checker, emit));
+      const batchResults = yield* withEvents<AgentEvent, ToolExecution[]>((emit) => this.executeBatch(batch, checker, emit, instructions));
       const readOnlyBatch = batch.every((call) => this.isReadOnlyTool(call))
         && batchResults.every((result) => result.result.metadata?.status !== "unknown");
       if (this.config.trackDelivery && (!readOnlyBatch || hooks?.mayHaveSideEffects() && !observeAfterHooks)) await this.#delivery.observe(new Set(batchResults.filter((result) => !result.result.isError && (result.toolName === "EditFile" || result.toolName === "WriteFile")).map((result) => {
-        const args = batch.find((call) => call.id === result.toolId)!.input;
+        const args = calls.get(result.toolId)!.input;
         return resolve(this.config.workDir, String(args.file_path));
       })));
       for (const result of batchResults) {
-        const call = batch.find((item) => item.id === result.toolId);
+        const call = calls.get(result.toolId);
         if (call) this.#delivery.record(result.toolName, call.input, result.result);
       }
       for (const result of batchResults) {
-        const call = batch.find((item) => item.id === result.toolId);
+        const call = calls.get(result.toolId);
         await this.fireHook("post_tool_use", {
           toolName: result.toolName,
           ...(call ? { args: call.input, ...hookFilePath(call.input) } : {}),
@@ -582,7 +586,6 @@ export class Agent {
       results.push(...batchResults);
     }
 
-    await this.recordReadFiles(toolUses, results);
     const resultBlocks: ToolResultBlock[] = results.map((result) => ({
       type: "tool_result",
       toolUseId: result.toolId,
@@ -592,13 +595,17 @@ export class Agent {
         ...(typeof result.result.metadata.exitCode === "number" ? { exitCode: result.result.metadata.exitCode } : {}),
         ...(result.result.metadata.logPath ? { logPath: result.result.metadata.logPath } : {}),
       } } : {}),
-      ...(result.result.metadata?.status === "unknown" ? { executionState: "unknown" as const } : {}),
+      ...(result.result.metadata?.status === "unknown" || result.result.metadata?.status === "not_executed"
+        ? { executionState: result.result.metadata.status } : {}),
       ...(result.result.metadata?.read && result.result.metadata.filePath ? { evidence: { path: this.readEvidencePath(result.result.metadata.filePath), ...result.result.metadata.read } } : {}),
     }));
     this.config.conversation.addToolResultsMessage(resultBlocks);
+    // Keep tool results adjacent to their calls, even when new guidance is discovered.
+    for (const instruction of instructions) this.config.conversation.addSystemReminder(instruction);
+    this.recordLookups(toolUses, results);
 
     for (const result of results) {
-      const toolUse = toolUses.find((item) => item.id === result.toolId);
+      const toolUse = calls.get(result.toolId);
       if (toolUse && result.result.isError) {
         const signature = createHash("sha256").update(JSON.stringify([this.#delivery.revision, result.toolName, toolUse.input, result.result.metadata?.exitCode ?? result.result.output.replace(/日志：[^\n]*/g, "日志：[已保留]")])).digest("hex");
         this.#failureCounts.set(signature, (this.#failureCounts.get(signature) ?? 0) + 1);
@@ -622,12 +629,18 @@ export class Agent {
     toolUses: readonly ToolUseBlock[],
     checker: PermissionChecker,
     emit: (event: AgentEvent) => void,
+    instructions: string[],
   ): Promise<ToolExecution[]> {
     const metricTools = new Map<string, string>();
+    const scanned = new Set<string>();
+    const cacheable = !this.config.hookEngine?.mayHaveSideEffects() && toolUses.every((call) => this.isReadOnlyTool(call));
+    if (!cacheable) this.#readCache.clear();
     const executor = new StreamingExecutor(this.config.registry, {
       workDir: this.config.workDir,
       pathSandbox: checker.pathSandbox,
       readFiles: this.#readFiles,
+      ...(cacheable ? { readCache: this.#readCache } : {}),
+      readPageChars: Math.min(12_000, toolOutputBudget(this.effectiveBudget.contextWindow, this.effectiveBudget.maxOutput).singleResultLimit),
       fileVersions: this.#fileVersions,
       ...(this.config.fileHistory === undefined ? {} : { fileHistory: this.config.fileHistory }),
       abortSignal: this.#signal,
@@ -644,7 +657,11 @@ export class Agent {
         const status = result.metadata?.status === "cancelled" ? "cancelled" as const : result.metadata?.status === "timeout" ? "timeout" as const : result.isError ? "failed" as const : "completed" as const;
         try { this.config.onToolEnd?.(toolId, toolName, result); }
         catch (error) { const span = metricTools.get(toolId); if (span) this.metrics.end(span, "unknown"); throw error; }
-        finally { const span = metricTools.get(toolId); if (span) this.metrics.end(span, status); }
+        finally {
+          const span = metricTools.get(toolId);
+          const source = result.metadata?.lookupOnly ? `index-${result.metadata.readSource}` : result.metadata?.searchSource;
+          if (span) this.metrics.end(span, status, source ? { source } : {});
+        }
       },
     });
     const executions = new Map<string, ToolExecution>();
@@ -676,10 +693,13 @@ export class Agent {
         && toolUse.name !== "Glob" && toolUse.name !== "Grep";
       const target = hasFileTarget && typeof toolUse.input.file_path === "string" && toolUse.input.file_path.trim()
         ? resolve(this.config.workDir, toolUse.input.file_path) : undefined;
-      const newInstructions = target ? discoverInstructions(dirname(target)).filter((source) => !this.#instructionPaths.has(source.path)) : [];
+      const directory = target && dirname(target);
+      const newInstructions = directory && !scanned.has(directory)
+        ? discoverInstructions(directory).filter((source) => !this.#instructionPaths.has(source.path)) : [];
+      if (directory && cacheable) scanned.add(directory);
       for (const source of newInstructions) {
         this.#instructionPaths.add(source.path);
-        this.config.conversation.addSystemReminder(`Applicable project instructions from ${source.path}:\n${source.content}`);
+        instructions.push(`Applicable project instructions from ${source.path}:\n${source.content}`);
       }
       if (tool?.category === "write" && newInstructions.length) {
         executions.set(toolUse.id, { toolId: toolUse.id, toolName: toolUse.name, elapsed: 0,
@@ -796,7 +816,7 @@ export class Agent {
       executor.submit(toolUse.id, toolUse.name, toolUse.input);
     }
 
-    for (const executed of await executor.collectResults()) {
+    for (const executed of await executor.collectResults(cacheable)) {
       executions.set(executed.toolId, executed);
     }
 
@@ -911,37 +931,55 @@ export class Agent {
     return relative(this.#workspaceRoot, filePath).replaceAll("\\", "/");
   }
 
-  private async recordReadFiles(
-    toolUses: readonly ToolUseBlock[],
-    results: readonly ToolExecution[],
-  ): Promise<void> {
-    const successful = new Set(
-      results.filter((result) => !result.result.isError).map((result) => result.toolId),
-    );
+  private recordLookups(toolUses: readonly ToolUseBlock[], results: readonly ToolExecution[]): void {
+    const byId = new Map(results.map(({ toolId, result }) => [toolId, result]));
+    const searches = new Map<string, string>();
+    const turn = ++this.#lookupTurn;
+    let observed = 0;
+    let repeats = 0;
     for (const toolUse of toolUses) {
-      if (toolUse.name !== "ReadFile" || !successful.has(toolUse.id)) continue;
-      const filePath = toolUse.input.file_path;
-      if (typeof filePath !== "string" || filePath === "") continue;
-      try {
-        const result = results.find((result) => result.toolId === toolUse.id);
-        if (result) {
-          const absolutePath = result.result.metadata?.filePath ?? resolve(this.#workspaceRoot, filePath);
-          const read = result.result.metadata?.read;
-          if (read) {
-            const previous = this.#readEvidence.get(absolutePath) ?? [];
-            const same = previous.filter((entry) => entry.version === read.version);
-            const kind = previous.length && previous.at(-1)?.version !== read.version ? "changed" : same.some((entry) => entry.startLine <= read.startLine && entry.endLine >= read.endLine) ? "repeat" : same.some((entry) => entry.endLine >= read.startLine && entry.startLine <= read.endLine) ? "overlap" : "new";
-            const evidence: ReadEvidence = { path: this.readEvidencePath(absolutePath), ...read, toolId: toolUse.id, kind };
-            this.metrics.read(evidence); this.#readEvidence.set(absolutePath, [...(kind === "changed" ? [] : previous), evidence].slice(-128));
-            if (this.#delivery.readOnlyInspection && kind === "repeat" && ++this.#repeatedReadCount === 3) {
-              this.config.conversation.addSystemReminder("本次只读任务已经多次读取相同版本及范围。优先使用已有证据。若还缺关键事实，只查缺失的位置，否则交付结论并注明未覆盖部分。");
-            }
-          }
-          this.#recoveryState.recordFileRead(absolutePath, result.result.output, read);
-        }
-      } catch {
-        // Recovery is optional and must never replace the actual tool result.
+      const result = byId.get(toolUse.id);
+      if (!result || result.isError || result.metadata?.status === "unknown") continue;
+      if (result.metadata?.searchSource || result.metadata?.lookupOnly && toolUse.input.fresh !== true) {
+        const key = searchKey(toolUse.name, toolUse.input);
+        const digest = createHash("sha256").update(result.output).digest("hex");
+        const previous = this.#recentLookups.get(key);
+        if (previous && turn - previous.turn <= 6 && previous.digest === digest) repeats++;
+        searches.set(key, digest);
+        observed++;
+        continue;
       }
+      const filePath = toolUse.input.file_path;
+      if (toolUse.name !== "ReadFile" || result.metadata?.lookupOnly || typeof filePath !== "string" || !filePath) continue;
+      const absolutePath = result.metadata?.filePath ?? resolve(this.#workspaceRoot, filePath);
+      const read = result.metadata?.read;
+      this.#recoveryState.recordFileRead(absolutePath, result.output, read);
+      if (!read) continue;
+      if (toolUse.input.fresh !== true && read.startLine > 0) observed++;
+
+      const previous = this.#readEvidence.get(absolutePath) ?? [];
+      const same = previous.filter((entry) => entry.version === read.version);
+      const kind = previous.length && previous.at(-1)?.version !== read.version ? "changed"
+        : same.some((entry) => entry.startLine <= read.startLine && entry.endLine >= read.endLine) ? "repeat"
+        : same.some((entry) => entry.endLine >= read.startLine && entry.startLine <= read.endLine) ? "overlap" : "new";
+      const source = result.metadata?.readSource;
+      const evidence: ReadEvidence = { path: this.readEvidencePath(absolutePath), ...read, toolId: toolUse.id, kind, ...(source ? { source } : {}) };
+      this.metrics.read(evidence);
+      this.#readEvidence.set(absolutePath, [...(kind === "changed" ? [] : previous), evidence].slice(-128));
+      if (kind === "repeat" && read.startLine > 0 && toolUse.input.fresh !== true) repeats++;
+    }
+    // Compare recent evidence, never reuse older search output for execution.
+    if (observed !== toolUses.length) this.#recentLookups.clear();
+    else for (const [key, digest] of searches) {
+      this.#recentLookups.delete(key);
+      this.#recentLookups.set(key, { digest, turn });
+      if (this.#recentLookups.size > 32) this.#recentLookups.delete(this.#recentLookups.keys().next().value!);
+    }
+    this.#repeatedLookupTurns = repeats > 0 && repeats === toolUses.length ? this.#repeatedLookupTurns + 1 : 0;
+    if (this.#repeatedLookupTurns === 2) {
+      this.config.conversation.addSystemReminder(searches.size
+        ? "连续两轮查询没有新增证据。已定位文件时用 ReadFile 按行查看，未命中时换用调用点、符号名或路径。证据足够时继续执行或交付结论。"
+        : "连续两轮只读取了同版本已覆盖的行。请复用已有证据，缺少信息时用 Grep 定位并按 offset 和 limit 只读缺失范围。信息充分时请继续任务或交付结论。");
     }
   }
 }

@@ -107,7 +107,7 @@ export function snipStale(messages: ConversationMessage[]): ConversationMessage[
     return {
       role: message.role,
       content: message.content.map((block) => {
-        if (block.type !== "tool_result" || block.content.length <= OLD_RESULT_SNIP_CHARS || block.content.startsWith("<persisted-output>")) return block;
+        if (block.type !== "tool_result" || block.isError || block.executionState || block.content.length <= OLD_RESULT_SNIP_CHARS || block.content.startsWith("<persisted-output>")) return block;
         return { ...block, content: `[Stale output snipped: ${block.content.length} chars]` };
       }),
     };

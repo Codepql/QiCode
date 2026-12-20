@@ -78,7 +78,10 @@ export function usingToolsSection(): Section {
     priority: 40,
     content: [
       "# 使用你的工具",
-      "- ReadFile 读已知文件片段；Glob 找路径；Grep 搜内容。先缩小路径和范围，长文件分页读取；已有结果够用时不重复读取。",
+      "- 复杂任务可用 UpdatePlan 同步关键步骤，尽量与实际操作同轮提交，有实质进展再更新。简单问题和小改动直接处理。计划状态只代表进度，交付以实际结果为准。",
+      "- 已知文件和声明名时用 ReadFile 的 symbol 直接读定义附近。只需查看大文件结构时用 symbol=*，同名或索引不完整时用行号、Grep 核对。",
+      "- 跨文件追踪已知符号时，用 Grep 的 output_mode=references 查声明、调用与导入候选，再核对路径和绑定关系。同名结果不能直接证明调用关系。",
+      "- 已知文件用 ReadFile 定向读片段，Glob 找路径，Grep 搜内容。跨目录搜索预计命中很多时先用 files_with_matches 或 count 缩小范围，精确搜索可直接带 context。独立查询可同轮发出，已有证据足够时直接推进任务。",
       "- EditFile 精确替换，WriteFile 创建或完整覆盖；编辑已有文件前先用 ReadFile 确认最新内容，遇到版本冲突重新读取，不覆盖外部改动。",
       "- 判断文件是否存在也用 Glob，多个路径可并行查询。不要为文件探测、搜索、截取行而启动 cmd 的 if exist、PowerShell、Python 或 Node 脚本。",
       "- Bash 执行 Git、项目命令和其他专用工具未覆盖的操作，使用环境中实际 Shell 的语法；不要用命令绕过文件编辑和权限保护。",

@@ -193,6 +193,7 @@ pnpm dev
 | 操作 | 按键 |
 | --- | --- |
 | 发送 / 换行 | Enter / Ctrl+J；支持增强按键的终端也可用 Shift+Enter 或 Alt+Enter 换行 |
+| 搜索命令 | 输入 `/`，可接中文关键词、命令名或别名。↑/↓ 选择，Tab 补全，Enter 执行完整命令，Esc 收起 |
 | 移动与编辑 | 方向键、Home/End、Ctrl+A/E、Ctrl+Left/Right、Ctrl+W/U/K |
 | 浏览本次进程的输入历史 | 编辑器首/末显示行处按 ↑/↓，返回时保留未发送草稿 |
 | 手动粘贴模式 | Alt+V（或终端允许时 Ctrl+V）切换；模式中 Enter 只换行，退出模式后 Enter 发送 |
@@ -205,7 +206,9 @@ pnpm dev
 
 打开弹窗后，键盘只作用于该弹窗。聊天上翻后暂停跟随输出，Ctrl+End 恢复；鼠标捕获开启时可使用终端的 Shift+拖选操作选择复制。窗口小于 40×10 时保留草稿并暂停输入，恢复尺寸后继续编辑。
 
-运行中可继续编辑并按 Enter 提交当前任务补充，在下一工具批次或模型请求边界生效；Alt+Q 取回最近一条未消费补充。Esc/Ctrl+C 可取消当前任务，已生效的修改保留。真实终端输入法和选择复制的兼容性验收状态见 [第一期实现记录](docs/Optimize-plan/terminal-ux/phase-1-implementation.md)。
+例如，输入 `/恢复` 后按 Tab 补成 `/resume`，再按 Enter 打开历史会话。运行中菜单只列出当下可用的命令。手动输入的未知命令或暂不可用命令会留在输入框，方便修改。通过 ↑/↓ 找回的命令仍按命令执行，粘贴的斜杠文本仍作为正文发送。
+
+运行中可以查看当前阶段、轮次和耗时。按 Enter 补充当前任务，在下一工具批次或模型请求边界生效，Alt+Q 取回最近一条未消费补充。按 Alt+J 将独立需求排入下一任务，Alt+U 取回编辑。Esc/Ctrl+C 可取消当前任务，已生效的修改保留。真实终端输入法和选择复制的兼容性验收状态见 [第一期实现记录](docs/Optimize-plan/terminal-ux/phase-1-implementation.md)。
 
 第二期加入了命令实时输出与日志、编辑 diff、修改后的验证记录、结构化会话恢复和执行预算。默认总任务预算 15 分钟，模型响应空闲上限 120 秒，单命令默认 120 秒、可指定到 600 秒；权限等待暂停总任务计时。模型可用 Bash 的 `purpose: verification` 标记检查，验证失败会回到执行循环，最多 3 轮失败修复。代码改变后，旧验证记录不再作为当前通过证据。
 
@@ -228,6 +231,12 @@ pnpm dev
 `/settings` 保存项目级布局、显示和安全权限偏好，存储在 `.qicode/ui.json`；`/settings bind tasks alt+b` 可调整入口按键，冲突会拒绝保存。详细范围见 [第三期实现记录](docs/Optimize-plan/terminal-ux/phase-3-implementation.md)。
 
 第四期已接入本地 `/stats` 性能记录、统一模型预算、并发授权排队和文件读取证据；使用方式与验证范围见 [第四期实现记录](docs/Optimize-plan/terminal-ux/phase-4-reliability/implementation.md)。真实模型/pi 对照与人工终端验收仍待进行。
+
+第六期优化了重复读取、源码定位和长任务恢复。同一任务内，`ReadFile` 可复用未变更的文件快照，大文件默认分页。需要重新核对磁盘内容时可明确要求强制重读。`Grep` 支持只列命中文件或统计匹配行数。同批相同查询会共享搜索，`/stats` 可查看读取与搜索复用次数。范围与离线验证见 [第六期实现记录](docs/Optimize-plan/terminal-ux/phase-6-execution.md)。
+
+想定位大文件中的方法，可以直接说“看一下 `src/agent/agent.ts` 里的 `executeBatch`”。`ReadFile` 支持按声明名定位，`symbol="*"` 可浏览文件结构。多步骤任务中，模型可用 `UpdatePlan` 更新进度。输入 `/tasks` 选中主任务后按 Tab 查看步骤。
+
+跨文件追踪符号时，`Grep` 的 `references` 模式会列出声明、调用和导入候选。使用 `/resume` 恢复有计划的会话后，可先打开 `/tasks` 核对进度，再输入“继续”接着处理未完成步骤。恢复本身不会重跑工具。
 
 ### 工具列表
 

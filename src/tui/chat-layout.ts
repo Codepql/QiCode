@@ -4,6 +4,7 @@ import type { ConversationMessage, ToolResultBlock } from "../conversation/types
 import { sanitizeTerminalText } from "./sanitize-terminal.js";
 import { cellWidth, truncateCells, wrapRows } from "./text-layout.js";
 import { formatArgs } from "./tool-display.js";
+import { parsePlan, planLines } from "../tools/update-plan.js";
 
 export interface InlineStyle { bold?: boolean; italic?: boolean; code?: boolean; strike?: boolean; link?: boolean }
 export interface InlineSpan extends InlineStyle { start: number; end: number }
@@ -78,9 +79,8 @@ function markdownChunks(tokens: readonly Token[], width: number): Chunk[] {
 // Bound caches by recent message objects; no process-wide transcript retention.
 const markdownCache = new WeakMap<ConversationMessage, { text: string; width: number; chunks: Chunk[] }>();
 const lineCache = new WeakMap<ConversationMessage, { text: string; width: number; index: number; results: string; lines: ChatLine[] }>();
-export function layoutChat(messages: readonly ConversationMessage[], streamingText: string, activeTools: readonly ActiveTool[], width: number, toolPreview = true, expanded?: { id: string; output?: string; hint?: string }, selected?: string): ChatLine[] {
+function createLineWriter(width: number) {
   const lines: ChatLine[] = [];
-  const results = new Map<string, ToolResultBlock>(messages.flatMap((message) => message.content).filter((block) => block.type === "tool_result").map((result) => [result.toolUseId, result]));
   const gutter = width >= 48 ? 2 : 0;
   const bodyWidth = Math.max(1, width - gutter - 1);
   function append(id: string, text: string, kind: ChatLine["kind"], spans?: InlineSpan[]): void {
@@ -92,10 +92,23 @@ export function layoutChat(messages: readonly ConversationMessage[], streamingTe
   function chunks(id: string, parts: Chunk[]): void {
     parts.forEach((chunk, i) => append(`${id}:${i}`, chunk.text, chunk.kind, chunk.spans));
   }
+  return { lines, append, chunks, bodyWidth };
+}
+
+export function layoutHistory(messages: readonly ConversationMessage[], width: number, toolPreview = true, expanded?: { id: string; output?: string; hint?: string }, selected?: string) {
+  const { lines, append, chunks, bodyWidth } = createLineWriter(width);
+  const results = new Map<string, ToolResultBlock>();
+  const toolIds = new Set<string>();
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === "tool_result") results.set(block.toolUseId, block);
+    }
+  }
   messages.forEach((message, index) => {
     const text = Conversation.visibleText(message);
     if (message.role === "user" && text.trimStart().startsWith("<system-reminder>")) return;
     const tools = message.content.filter((block) => block.type === "tool_use");
+    for (const tool of tools) toolIds.add(tool.id);
     if (!text && !tools.length) return;
     const resultKey = tools.map((tool) => {
       const result = results.get(tool.id);
@@ -128,7 +141,8 @@ export function layoutChat(messages: readonly ConversationMessage[], streamingTe
       append(`tool:${tool.id}`, `${selected === tool.id ? "› " : ""}${result ? result.isError ? "✗" : "✓" : "●"} ${tool.name}${code !== undefined ? ` [退出码 ${code}]` : ""} ${args}`, result?.isError ? "error" : "tool");
       if (expanded?.id === tool.id && result) {
         if (expanded.hint) append(`log-page:${tool.id}`, expanded.hint, "tool");
-        append(`result:${tool.id}`, expanded.output ?? result.content, result.isError ? "error" : "tool");
+        const steps = tool.name === "UpdatePlan" && !result.isError ? parsePlan(tool.input.steps) : undefined;
+        append(`result:${tool.id}`, steps ? planLines(steps).join("\n") : expanded.output ?? result.content, result.isError ? "error" : "tool");
         if (result.display?.logPath) append(`log:${tool.id}`, result.display.logPath, "tool");
       } else if ((toolPreview || result?.isError) && result?.content) {
         const previewLines = sanitizeTerminalText(result.content).split("\n").filter((line) => line.trim());
@@ -140,16 +154,26 @@ export function layoutChat(messages: readonly ConversationMessage[], streamingTe
     append(`${id}:gap`, "", "text");
     if (!interactive) lineCache.set(message, { text, width, index, results: resultKey, lines: lines.slice(start) });
   });
+  return { lines, results, toolIds, messageCount: messages.length, width };
+}
+
+export function appendLiveOutput(history: ReturnType<typeof layoutHistory>, streamingText: string, activeTools: readonly ActiveTool[]): ChatLine[] {
+  if (!streamingText && !activeTools.length) return history.lines;
+  const { lines, append, chunks, bodyWidth } = createLineWriter(history.width);
   if (streamingText) {
-    const id = `message:${messages.length}`;
+    const id = `message:${history.messageCount}`;
     append(`${id}:role`, "QiCode", "assistant");
     chunks(`${id}:text`, markdownChunks(marked.lexer(sanitizeTerminalText(streamingText)), bodyWidth));
   }
   for (const tool of activeTools) {
-    if (!lines.some((line) => line.id === `tool:${tool.toolId}`)) append(`tool:${tool.toolId}`, `${tool.running ? "●" : "○"} ${tool.toolName} ${formatArgs(tool.args)}`, "tool");
+    if (!history.toolIds.has(tool.toolId) && !lines.some((line) => line.id === `tool:${tool.toolId}`)) append(`tool:${tool.toolId}`, `${tool.running ? "●" : "○"} ${tool.toolName} ${formatArgs(tool.args)}`, "tool");
     if (tool.output) append(`progress:${tool.toolId}`, tool.output.slice(-2000).split("\n").slice(-6).join("\n"), "tool");
   }
-  return lines;
+  return history.lines.concat(lines);
+}
+
+export function layoutChat(messages: readonly ConversationMessage[], streamingText: string, activeTools: readonly ActiveTool[], width: number, toolPreview = true, expanded?: { id: string; output?: string; hint?: string }, selected?: string): ChatLine[] {
+  return appendLiveOutput(layoutHistory(messages, width, toolPreview, expanded, selected), streamingText, activeTools);
 }
 
 export function findAnchor(lines: readonly ChatLine[], anchor: { id: string; offset: number }, fallback: number): number {

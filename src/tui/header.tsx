@@ -9,6 +9,7 @@ export interface HeaderProps {
   workDir: string;
   columns?: number;
   rows?: number;
+  highContrast?: boolean;
 }
 
 export function Header({
@@ -17,6 +18,7 @@ export function Header({
   workDir,
   columns = process.stdout.columns ?? 80,
   rows = process.stdout.rows ?? 24,
+  highContrast = false,
 }: HeaderProps) {
   const showCat = columns >= 32 && rows >= 8;
   return (
@@ -28,12 +30,12 @@ export function Header({
         </Box>
       )}
       <Box flexDirection="column" width={Math.max(1, columns - 1 - (showCat ? 11 : 0))} minWidth={0}>
-        <Text wrap="truncate-end"><Text bold color={theme.brand}>QiCode</Text><Text dimColor> v{version}</Text></Text>
-        <Text wrap="truncate-end"><Text dimColor>模型 </Text><Text color={theme.accent}>{model}</Text></Text>
-        <Text dimColor wrap="truncate-end">{workDir}</Text>
+        <Text wrap="truncate-end"><Text bold color={theme.brand}>QiCode</Text><Text dimColor={!highContrast}> v{version}</Text></Text>
+        <Text wrap="truncate-end"><Text dimColor={!highContrast}>模型 </Text><Text color={theme.accent}>{model}</Text></Text>
+        <Text dimColor={!highContrast} wrap="truncate-end">{workDir}</Text>
       </Box>
       </Box>
-      {columns >= 40 && <Text color={theme.muted} dimColor wrap="truncate-end">{divider(columns)}</Text>}
+      {columns >= 40 && <Text color={theme.muted} dimColor={!highContrast} wrap="truncate-end">{divider(columns)}</Text>}
     </Box>
   );
 }

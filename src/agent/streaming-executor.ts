@@ -1,6 +1,9 @@
 import type { ToolRegistry } from "../tools/registry.js";
 import type { ToolContext, ToolResult } from "../tools/types.js";
 import { validateToolInput } from "../tools/validate.js";
+import { GrepTool } from "../tools/grep.js";
+import { GlobTool } from "../tools/glob.js";
+import { searchKey } from "../tools/search-key.js";
 
 interface PendingCall {
   toolId: string;
@@ -35,12 +38,14 @@ export class StreamingExecutor {
     });
   }
 
-  async collectResults(): Promise<ExecutedToolCall[]> {
+  async collectResults(shareSearches = false): Promise<ExecutedToolCall[]> {
     const pending = this.#pending.splice(0);
-    return Promise.all(pending.map((call) => this.execute(call)));
+    // A new batch may observe new or deleted files, even with identical arguments.
+    const searches = shareSearches ? new Map<string, Promise<ToolResult>>() : undefined;
+    return Promise.all(pending.map((call) => this.execute(call, searches)));
   }
 
-  async execute(call: PendingCall): Promise<ExecutedToolCall> {
+  async execute(call: PendingCall, searches?: Map<string, Promise<ToolResult>>): Promise<ExecutedToolCall> {
     const startedAt = Date.now();
     const tool = this.registry.get(call.toolName);
     if (!tool) {
@@ -58,7 +63,15 @@ export class StreamingExecutor {
       if (this.context.abortSignal?.aborted) return this.result(call, { output: "操作已取消，工具未执行", isError: true, metadata: { status: "cancelled" } }, startedAt);
       this.context.onToolStart?.(call.toolId, call.toolName, call.args);
       started = true;
-      const result = await tool.execute(call.args, { ...this.context, onUpdate: (output) => this.context.onToolUpdate?.(call.toolId, call.toolName, output) });
+      const key = searches && (tool.constructor === GrepTool || tool.constructor === GlobTool)
+        ? searchKey(call.toolName, call.args) : undefined;
+      const shared = key && searches?.get(key);
+      const pending = shared || tool.execute(call.args, { ...this.context, onUpdate: (output) => this.context.onToolUpdate?.(call.toolId, call.toolName, output) });
+      if (key && !shared) searches?.set(key, pending);
+      const outcome = await pending;
+      const result: ToolResult = key ? {
+        ...outcome, metadata: { ...outcome.metadata, searchSource: shared ? "shared" : "scan" },
+      } : outcome;
       ended = true;
       this.context.onToolEnd?.(call.toolId, call.toolName, result);
       return this.result(call, result, startedAt);

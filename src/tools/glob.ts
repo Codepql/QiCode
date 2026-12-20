@@ -68,7 +68,8 @@ export class GlobTool implements Tool {
       return {
         output: ordered.length === 0
           ? "No files matched the pattern."
-          : ordered.map(({ match }) => match.replaceAll("\\", "/")).join("\n"),
+          : ordered.map(({ match }) => match.replaceAll("\\", "/")).join("\n")
+            + (matches.length > MAX_MATCHES ? `\n[共匹配 ${matches.length} 个文件，仅处理前 ${MAX_MATCHES} 个。请缩小 path 或 pattern。]` : ""),
         isError: false,
       };
     } catch (error) {

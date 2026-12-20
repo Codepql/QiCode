@@ -81,8 +81,10 @@ export class Conversation {
     this.#longTermMemoryInjected = true;
   }
 
-  getMessages(): ConversationMessage[] {
-    return this.#messages.map(cloneMessage);
+  get messageCount(): number { return this.#messages.length; }
+
+  getMessages(start = 0): ConversationMessage[] {
+    return (start ? this.#messages.slice(start) : this.#messages).map(cloneMessage);
   }
 
   restoreMessages(
