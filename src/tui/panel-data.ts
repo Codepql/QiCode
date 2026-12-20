@@ -3,12 +3,16 @@ import type { TeammateUIState } from "../teams/progress.js";
 import type { Choice } from "./choice-dialog.js";
 import type { UiPreferences } from "./preferences.js";
 import { readGitState } from "../worktree/git-state.js";
+import { planLines, planProgress, type PlanStep } from "../tools/update-plan.js";
 
-export interface PrimaryTask { id: string; title: string; status: string; action: string; detail: string; started: number; liveOutput?: string }
+export interface PrimaryTask { id: string; title: string; status: string; action: string; detail: string; started: number; liveOutput?: string; plan?: PlanStep[]; limits?: string }
 export function taskChoices(primary: PrimaryTask | undefined, background: readonly BackgroundTaskSnapshot[], teammates: readonly TeammateUIState[], workDir: string): Choice[] {
   const location = `启动工作目录：${workDir}\n当前分支：${readGitState(workDir)?.branch || "未知 / 非 Git / detached HEAD"}\n工具创建的独立目录请核对 Worktree 输出，后台执行目录不能由启动目录推断。`;
+  const plan = primary?.plan;
+  const progress = plan?.length ? planProgress(plan) : "";
+  const checklist = plan?.length ? "\n" + [progress, ...planLines(plan)].join("\n") + "\n" : "";
   return [
-    ...(primary ? [{ id: "primary", label: `主任务 · ${primary.status} · ${primary.title}`, detail: `${primary.title}\n状态：${primary.status}\n最近动作：${primary.action}\n开始：${new Date(primary.started).toLocaleString()}\n${location}\n${primary.detail}\n${primary.liveOutput ?? ""}` }] : []),
+    ...(primary ? [{ id: "primary", label: `主任务 · ${primary.status} · ${progress || primary.title}`, detail: `${primary.title}\n状态：${primary.status}${checklist}\n最近动作：${primary.action}\n开始：${new Date(primary.started).toLocaleString()}\n${location}\n${primary.detail}\n${primary.liveOutput ?? ""}` }] : []),
     ...background.map((task) => ({ id: `background:${task.id}`, label: `后台 · ${task.status} · ${task.description}`, detail: `${task.id}\n${task.description}\n状态：${task.status}\n${location}\n${task.result ?? task.error ?? "尚无最终输出"}` })),
     ...teammates.map((member) => ({ id: `member:${member.teamName}:${member.name}`, label: `团队 ${member.teamName} · ${member.name} · ${member.status}`, detail: `${member.name}\n状态：${member.status}\n${location}\n${JSON.stringify(member.progress.recentActivities, null, 2)}` })),
   ];
@@ -24,6 +28,7 @@ export function settingsChoices(preferences: UiPreferences, source: string): Cho
 }
 export function hotkeyHelp(preferences: UiPreferences): string {
   return ["当前有效快捷键", ...Object.entries(preferences.bindings).map(([action, chord]) => `${chord}：${action}`),
+    "/ 搜索命令，支持中文 · ↑↓ 选择 · Tab 补全 · Enter 执行完整命令 · Esc 收起",
     "Enter 发送 · Ctrl+J 换行 · Alt+V 粘贴模式 · Ctrl+O 展开粘贴",
     "运行中：Enter 补充 · Alt+J 排下一任务 · Alt+Q 取回补充 · Alt+U 取回下一任务",
     "Alt+↑/↓ 选工具 · Alt+O 展开/收起 · Alt+PgUp/PgDn 翻日志 · PgUp/PgDn 浏览",

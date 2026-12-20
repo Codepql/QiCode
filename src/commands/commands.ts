@@ -16,6 +16,7 @@ export interface Command {
   aliases: string[];
   type: CommandType;
   description: string;
+  duringTask?: boolean;
   argumentHint?: string;
   handler: (context: CommandContext) => string;
 }
@@ -87,6 +88,8 @@ export class CommandRegistry {
       ?? this.#commands.get(this.#aliases.get(normalized) ?? "");
   }
 
+  get size(): number { return this.#commands.size; }
+
   listCommands(): Command[] {
     return [...this.#commands.values()]
       .sort((left, right) => left.name.localeCompare(right.name))
@@ -141,13 +144,13 @@ export function createDefaultRegistry(): CommandRegistry {
     name: "help",
     aliases: ["h", "?"],
     type: "local",
-    description: "Show available commands or details for one command",
+    description: "查看命令帮助，输入 /help 命令名 查看详情",
     handler: ({ args }) => {
       if (args !== "") {
         const command = registry.find(args);
-        if (!command) return `Unknown command: /${args}`;
+        if (!command) return `未知命令 /${args}`;
         const aliases = command.aliases.length > 0
-          ? `\nAliases: ${command.aliases.map((alias) => `/${alias}`).join(", ")}`
+          ? `\n别名 ${command.aliases.map((alias) => `/${alias}`).join(", ")}`
           : "";
         return `/${command.name} — ${command.description}${aliases}`;
       }
@@ -158,28 +161,28 @@ export function createDefaultRegistry(): CommandRegistry {
           : "";
         return `  /${command.name}${aliases}\n    ${command.description}`;
       });
-      return `Available commands:\n\n${commands.join("\n")}`;
+      return `可用命令\n\n${commands.join("\n")}`;
     },
   });
   registry.register({
     name: "clear",
     aliases: [],
     type: "local_ui",
-    description: "Clear the current conversation",
+    description: "清空当前对话视图，开始新会话",
     handler: () => "clear",
   });
   registry.register({
     name: "compact",
     aliases: ["c"],
     type: "local_ui",
-    description: "Force context compaction",
+    description: "压缩当前对话的上下文",
     handler: () => "compact",
   });
   registry.register({
     name: "status",
     aliases: ["s"],
     type: "local",
-    description: "Show current runtime status",
+    description: "查看运行状态和用量",
     handler: (context) => {
       const lines = ["QiCode Status"];
       const tokens = context.tokenCount?.();
@@ -197,56 +200,56 @@ export function createDefaultRegistry(): CommandRegistry {
     name: "session",
     aliases: [],
     type: "local",
-    description: "Show the active session and resume help",
+    description: "查看当前会话信息",
     handler: () => "Session is active. Use /resume to list past sessions.",
   });
   registry.register({
     name: "plan",
     aliases: ["p"],
     type: "local_ui",
-    description: "Enter plan mode",
+    description: "进入只读规划模式",
     handler: () => "plan",
   });
   registry.register({
     name: "do",
     aliases: [],
     type: "local_ui",
-    description: "Exit plan mode and continue execution",
+    description: "退出规划模式，切回默认权限",
     handler: () => "do",
   });
   registry.register({
     name: "resume",
     aliases: ["r"],
     type: "local_ui",
-    description: "List or resume a previous session",
+    description: "恢复历史会话，/resume latest 继续最近一次",
     handler: () => "resume",
   });
   registry.register({
     name: "quit",
     aliases: ["exit", "q"],
     type: "local_ui",
-    description: "Exit QiCode",
+    description: "退出 QiCode",
     handler: () => "quit",
   });
   registry.register({
     name: "memory",
     aliases: [],
     type: "local",
-    description: "Show or clear persistent memory",
+    description: "查看或清除长期记忆",
     handler: () => "memory",
   });
   registry.register({
     name: "permission",
     aliases: ["perm"],
     type: "local",
-    description: "Show or change permission mode",
+    description: "查看或切换权限模式，重置临时授权",
     handler: () => "permission",
   });
   registry.register({
     name: "review",
     aliases: [],
     type: "prompt",
-    description: "Ask the agent to review uncommitted changes",
+    description: "审查未提交的代码改动",
     handler: ({ args }) => {
       const prompt = "Review the current uncommitted changes. Run `git status` and `git diff` to identify bugs, security issues, and unnecessary complexity.";
       return args === "" ? prompt : `${prompt}\n\nFocus on: ${args}`;
@@ -256,36 +259,50 @@ export function createDefaultRegistry(): CommandRegistry {
     name: "rewind",
     aliases: [],
     type: "local_ui",
-    description: "List or restore file checkpoints",
+    description: "预览文件检查点，选择回退范围",
     handler: () => "rewind",
   });
   registry.register({
     name: "mcp",
     aliases: [],
     type: "local",
-    description: "Show connected MCP servers and tools",
+    description: "查看已连接的 MCP 服务和工具",
     handler: () => "mcp",
   });
   registry.register({
     name: "skills",
     aliases: [],
     type: "local_ui",
-    description: "List available Skills",
+    description: "查看可用技能",
     handler: () => "skills",
   });
 
   for (const [name, description] of [
-    ["model", "选择已配置的模型；运行中登记待切换"],
+    ["model", "切换模型，运行中可预约切换"],
     ["new", "新建会话，保留原会话和草稿"],
-    ["rename", "命名当前会话：/rename 标题"],
-    ["settings", "偏好设置与按键配置"],
-    ["hotkeys", "查看当前有效快捷键"],
-    ["tasks", "查看任务、日志与单项取消"],
-    ["stats", "查看本地任务耗时、压缩与用量；/stats list 查看历史"],
-    ["files", "搜索并引用工作区文件；/files remove <序号> 移除"],
-  ] as const) registry.register({ name, aliases: [], type: "local_ui", description, handler: () => name });
+    ["rename", "重命名当前会话，输入 /rename 标题"],
+    ["settings", "调整偏好设置和按键绑定"],
+    ["hotkeys", "查看当前快捷键"],
+    ["tasks", "查看任务和日志，取消指定任务"],
+    ["stats", "查看耗时和用量，/stats list 查看历史"],
+    ["files", "搜索并引用工作区文件"],
+  ] as const) registry.register({
+    name, aliases: [], type: "local_ui", description, handler: () => name,
+    duringTask: ["model", "tasks", "stats", "settings", "hotkeys", "files"].includes(name),
+  });
 
   return registry;
+}
+
+/** Resolve the /skill shorthand before deciding whether to accept the draft. */
+export function resolveCommand(input: string, registry: CommandRegistry) {
+  let parsed = parseCommand(input);
+  if (!parsed) return null;
+  if (parsed.name.toLowerCase() === "skill" && parsed.args && !registry.find("skill")) {
+    const [name, ...rest] = parsed.args.split(/\s+/);
+    if (name) parsed = { name, args: rest.join(" ") };
+  }
+  return { ...parsed, command: registry.find(parsed.name) };
 }
 
 export function parseCommand(input: string): ParsedCommand | null {

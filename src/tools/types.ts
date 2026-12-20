@@ -17,6 +17,10 @@ export interface ToolMetadata {
   firstChangedLine?: number;
   diff?: string;
   read?: { version: string; startLine: number; endLine: number; totalLines: number };
+  readSource?: import("./read-cache.js").ReadSource;
+  lookupOnly?: boolean;
+  plan?: import("./update-plan.js").PlanStep[];
+  searchSource?: "scan" | "shared";
 }
 
 export interface ToolContext {
@@ -24,6 +28,8 @@ export interface ToolContext {
   workDir: string;
   abortSignal?: AbortSignal;
   readFiles?: Set<string>;
+  readCache?: import("./read-cache.js").ReadCache;
+  readPageChars?: number;
   /** Last contents actually observed by this agent, keyed by canonical path. */
   fileVersions?: Map<string, string | null>;
   fileHistory?: {

@@ -31,8 +31,11 @@ export function ChatView({ messages, streamingText = "", activeTools = [], maxHe
   const page = opened?.page;
   const hint = page ? `日志 ${page.offset}–${Math.min(page.offset + toolLogPageBytes, page.total)} / ${page.total} 字节 · Alt+PgUp/PgDn 翻页` : opened?.notice;
   const lines = useMemo(() => layoutChat(messages, streamingText, activeTools, width, toolPreview, openedId ? { id: openedId, ...(page ? { output: page.text } : {}), ...(hint ? { hint } : {}) } : undefined, selected), [messages, streamingText, activeTools, width, toolPreview, openedId, page, hint, selected]);
-  const contentHeight = Math.max(1, height - (lines.length > height ? 1 : 0));
-  const maxScroll = Math.max(0, lines.length - contentHeight);
+  // Paragraph and message separators belong between messages, never below the viewport.
+  const lineCount = lines.findLastIndex((line) => line.text.trim() !== "") + 1;
+  const showScroll = height >= 3 && lineCount > height;
+  const contentHeight = height - (showScroll ? 1 : 0);
+  const maxScroll = Math.max(0, lineCount - contentHeight);
   const [following, setFollowing] = useState(true);
   const anchor = useRef<{ id: string; offset: number } | null>(null);
   const scroll = useRef(0);
@@ -107,9 +110,13 @@ export function ChatView({ messages, streamingText = "", activeTools = [], maxHe
   }, active);
   return <Box flexDirection="column" height={height} flexShrink={0} overflow="hidden">
     {!lines.length && height >= 5 && <Box flexDirection="column" paddingTop={1} paddingLeft={2}>
-      <Text bold>从一个具体任务开始</Text>
-      <Text dimColor wrap="truncate-end">描述需求、粘贴报错，或用 @ 引用文件。</Text>
-      {height >= 8 && <Text dimColor wrap="truncate-end">/resume 会话 · /model 模型 · /settings 偏好</Text>}
+      <Text bold wrap="truncate-end">想先了解这个项目？</Text>
+      <Text wrap="truncate-end">试试「找到程序入口，解释启动流程」</Text>
+      {height >= 7 && <Box marginTop={1} flexDirection="column">
+        <Text dimColor={!highContrast} wrap="truncate-end"><Text color={theme.accent}>@路径 + Tab</Text>  搜索并引用文件</Text>
+        <Text dimColor={!highContrast} wrap="truncate-end"><Text color={theme.accent}>/resume</Text>      恢复历史会话</Text>
+        {height >= 9 && <Text dimColor={!highContrast} wrap="truncate-end"><Text color={theme.accent}>/model</Text>       切换模型</Text>}
+      </Box>}
     </Box>}
     {lines.slice(top, top + contentHeight).map((line, index) => <Text key={index} wrap="truncate-end"
       {...(line.kind === "user" ? { color: theme.accent, bold: true }
@@ -117,7 +124,7 @@ export function ChatView({ messages, streamingText = "", activeTools = [], maxHe
         : line.kind === "heading" ? { color: theme.accent, bold: true }
         : line.kind === "error" ? { color: theme.danger }
         : line.kind === "tool" ? { dimColor: !highContrast } : {})}>{renderLine(line)}</Text>)}
-    {lines.length > height && <Text dimColor wrap="truncate-end">{following ? "已到最新" : `历史 ${top + 1}/${lines.length} · ${seen.current === latest ? "已暂停跟随" : "有新输出"}`} · Ctrl+End 回到最新</Text>}
+    {showScroll && <Text dimColor={!highContrast} wrap="truncate-end">{following ? "PgUp 查看历史" : `历史 ${top + 1}/${lineCount} · ${seen.current === latest ? "已暂停跟随" : "有新输出"} · Ctrl+End 回到最新`}</Text>}
   </Box>;
 }
 

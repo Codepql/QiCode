@@ -12,6 +12,7 @@ import { ExitWorktreeTool } from "../tools/exit-worktree.js";
 import { GlobTool } from "../tools/glob.js";
 import { GrepTool } from "../tools/grep.js";
 import { ReadFileTool } from "../tools/read-file.js";
+import { UpdatePlanTool } from "../tools/update-plan.js";
 import { ToolRegistry } from "../tools/registry.js";
 import { ToolSearchTool } from "../tools/tool-search.js";
 import { WriteFileTool } from "../tools/write-file.js";
@@ -89,6 +90,7 @@ export function createToolRegistry(): ToolRegistry {
   registry.register(new BashTool());
   registry.register(new GlobTool());
   registry.register(new GrepTool());
+  registry.register(new UpdatePlanTool());
   registry.register(new ToolSearchTool(registry));
   registry.register(new EnterWorktreeTool());
   registry.register(new ExitWorktreeTool());

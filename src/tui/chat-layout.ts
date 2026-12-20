@@ -4,6 +4,7 @@ import type { ConversationMessage, ToolResultBlock } from "../conversation/types
 import { sanitizeTerminalText } from "./sanitize-terminal.js";
 import { cellWidth, truncateCells, wrapRows } from "./text-layout.js";
 import { formatArgs } from "./tool-display.js";
+import { parsePlan, planLines } from "../tools/update-plan.js";
 
 export interface InlineStyle { bold?: boolean; italic?: boolean; code?: boolean; strike?: boolean; link?: boolean }
 export interface InlineSpan extends InlineStyle { start: number; end: number }
@@ -128,7 +129,8 @@ export function layoutChat(messages: readonly ConversationMessage[], streamingTe
       append(`tool:${tool.id}`, `${selected === tool.id ? "› " : ""}${result ? result.isError ? "✗" : "✓" : "●"} ${tool.name}${code !== undefined ? ` [退出码 ${code}]` : ""} ${args}`, result?.isError ? "error" : "tool");
       if (expanded?.id === tool.id && result) {
         if (expanded.hint) append(`log-page:${tool.id}`, expanded.hint, "tool");
-        append(`result:${tool.id}`, expanded.output ?? result.content, result.isError ? "error" : "tool");
+        const steps = tool.name === "UpdatePlan" && !result.isError ? parsePlan(tool.input.steps) : undefined;
+        append(`result:${tool.id}`, steps ? planLines(steps).join("\n") : expanded.output ?? result.content, result.isError ? "error" : "tool");
         if (result.display?.logPath) append(`log:${tool.id}`, result.display.logPath, "tool");
       } else if ((toolPreview || result?.isError) && result?.content) {
         const previewLines = sanitizeTerminalText(result.content).split("\n").filter((line) => line.trim());

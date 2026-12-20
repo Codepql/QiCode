@@ -11,7 +11,7 @@ export interface MetricFields {
   decision?: "allow" | "deny" | "allowAlways" | "allowTask" | "allowSession";
 }
 export interface MetricUsage { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number }
-export interface ReadEvidence { path: string; version: string; startLine: number; endLine: number; totalLines: number; toolId: string; kind: "new" | "repeat" | "overlap" | "changed" }
+export interface ReadEvidence { path: string; version: string; startLine: number; endLine: number; totalLines: number; toolId: string; kind: "new" | "repeat" | "overlap" | "changed"; source?: import("../tools/read-cache.js").ReadSource }
 export interface RunIdentity { model: string; protocol: string; contextWindow: number; maxOutput: number; budgetSource: string; parentRunId?: string; endpointId?: string }
 export type MetricEvent = {
   version: 1; runId: string; atMs: number; timestamp: string;
@@ -168,6 +168,9 @@ export function formatMetrics(summary: RunSummary): string {
     const elapsed = group.some((span) => span.end === undefined) ? undefined : group.reduce((total, span) => total + (span.end! - span.start), 0);
     return `${group.length} 次 / ${ms(elapsed)}`;
   };
+  const searches = summary.spans.filter((span) => span.kind === "tool" && (span.fields.toolName === "Grep" || span.fields.toolName === "Glob"));
+  const indexes = summary.spans.filter((span) => span.kind === "tool" && span.fields.source?.startsWith("index-"));
+  const sources = [...summary.reads.map((read) => read.source), ...indexes.map((span) => span.fields.source?.slice(6))];
   return ["任务性能（本地记录）", `运行：${summary.runId} · ${summary.outcome}`, `模型：${summary.identity?.model ?? "未知"} · 容量 ${summary.identity?.contextWindow ?? "未知"} (${summary.identity?.budgetSource ?? "未知"})`,
     `总耗时 ${ms(summary.elapsedMs)} · 有效耗时 ${ms(summary.activeMs)} · 授权等待 ${ms(summary.approvalMs)}`,
     `首次工具 ${ms(summary.firstToolMs)} · 首文本 ${ms(summary.firstTextMs)}（从任务开始计）`,
@@ -178,6 +181,9 @@ export function formatMetrics(summary: RunSummary): string {
     "各项可能重叠，不相加；未知结束事件不记作 0。",
     `已知用量：输入 ${summary.usage.inputTokens ?? "未知"} · 缓存读取 ${summary.usage.cacheReadInputTokens ?? "未知"} · 输出 ${summary.usage.outputTokens ?? "未知"}${summary.usageIncomplete ? "（记录不完整）" : ""} · 费用未知`,
     `已读 ${summary.reads.length} 次 · 重复 ${summary.reads.filter((read) => read.kind === "repeat").length} · 重叠 ${summary.reads.filter((read) => read.kind === "overlap").length}`,
+    ...(indexes.length ? [`仅查声明索引 ${indexes.length} 次（未读取源码片段）`] : []),
+    ...(sources.some(Boolean) ? [`实际读盘 ${sources.filter((source) => source === "disk").length} · 复用快照 ${sources.filter((source) => source === "cache").length} · 并发共享 ${sources.filter((source) => source === "shared").length}`] : []),
+    ...(searches.some((span) => span.fields.source) ? [`搜索 ${searches.length} 次 · 同批共享 ${searches.filter((span) => span.fields.source === "shared").length} 次`] : []),
     ...summary.reads.slice(-12).map((read) => `${read.path}:${read.startLine}-${read.endLine} · ${read.version.slice(0, 12)} · ${read.kind}`),
     ...summary.spans.filter((span) => span.kind === "compaction").map((span) => `压缩 ${span.status ?? "未知"} · 消息估算 ${span.fields.beforeTokens ?? "未知"} → ${span.fields.afterTokens ?? "未知"}`),
     ...summary.spans.filter((span) => span.kind === "request").map((span) => `请求 ${span.fields.purpose ?? "main"} #${span.fields.attempt ?? 1} · ${span.status ?? "未知"} · 首事件 ${ms(span.firstEvent === undefined ? null : span.firstEvent - span.start)} · 首文本 ${ms(span.firstText === undefined ? null : span.firstText - span.start)}`),

@@ -8,9 +8,11 @@ export const emptyEditor = (): EditorState => ({ value: "", cursor: 0, pastes: [
 
 export function replaceRange(state: EditorState, start: number, end: number, text: string): EditorState {
   const delta = text.length - (end - start);
+  const value = state.value.slice(0, start) + text + state.value.slice(end);
   return {
     ...state,
-    value: state.value.slice(0, start) + text + state.value.slice(end),
+    value,
+    literal: state.literal && value.length > 0,
     cursor: start + text.length,
     pastes: state.pastes.flatMap((part) => {
       if (part.end <= start) return [part];

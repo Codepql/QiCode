@@ -7,7 +7,7 @@ import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import type { ConversationMessage } from "../../src/conversation/types.js";
 import { ChatView } from "../../src/tui/chat-view.js";
-import { Activity } from "../../src/tui/activity.js";
+import { Activity, activityLabel } from "../../src/tui/activity.js";
 import { Header } from "../../src/tui/header.js";
 import { InputBox } from "../../src/tui/input-box.js";
 import { PermissionDialog } from "../../src/tui/permission-dialog.js";
@@ -72,6 +72,27 @@ describe("TUI layout", () => {
   it("shows the active agent iteration in the activity label", () => {
     const view = render(<Activity active label="Iteration 2" startedAt={Date.now()} />);
     expect(view.lastFrame()).toContain("Iteration 2");
+  });
+
+  it("shows the live phase and tool count without arguments or private output", () => {
+    const tool = { toolId: "one", toolName: "ReadFile", args: { file_path: "secret" }, output: "private" };
+    expect(activityLabel("thinking", [], 1)).toBe("模型思考中 · 第 1 轮");
+    expect(activityLabel("streaming", [], 2)).toBe("接收回复 · 第 2 轮");
+    expect(activityLabel("processing", [tool])).toBe("准备 ReadFile");
+    expect(activityLabel("processing", [tool, { ...tool, running: true }, { ...tool, running: true }], 3)).toBe("执行 ReadFile 等 2 项 · 第 3 轮");
+  });
+
+  it("keeps a step visible in wide activity rows without displacing the phase on narrow terminals", () => {
+    const plan = [{ step: "定位声明", status: "completed" as const }, { step: "接入任务面板", status: "in_progress" as const }];
+    expect(activityLabel("waiting", [], 2, plan, 100)).toContain("计划 1/2 · 进行中 接入任务面板");
+    expect(activityLabel("waiting", [], 2, plan, 40)).toBe("等待模型 · 第 2 轮");
+  });
+
+  it.each([1, 2])("keeps the last answer visible with only %i chat rows", (height) => {
+    const view = render(<ChatView messages={[{ role: "assistant", content: [{ type: "text", text: "第一行\n最后一行" }] }]} maxHeight={height} />);
+    expect(view.lastFrame()).toContain("最后一行");
+    expect(view.lastFrame()?.split("\n").length).toBeLessThanOrEqual(height);
+    view.unmount();
   });
 
   it("removes terminal control sequences while preserving newlines and tabs", () => {

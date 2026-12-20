@@ -292,7 +292,7 @@ describe("App", () => {
     view.unmount();
   });
 
-  it("turns prompt slash commands into a normal agent request and consumes unknown commands", async () => {
+  it("runs prompt commands and retains unknown commands for correction", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "qicode-slash-prompt-"));
     const requests: ChatRequest[] = [];
     const view = render(
@@ -317,7 +317,8 @@ describe("App", () => {
     view.stdin.write("/unknown-command");
     await waitFor(() => (view.lastFrame() ?? "").includes("/unknown-command"));
     view.stdin.write("\r");
-    await waitFor(() => (view.lastFrame() ?? "").includes("Unknown command: /unknown-command"));
+    await waitFor(() => (view.lastFrame() ?? "").includes("未知命令"));
+    expect(view.lastFrame()).toContain("> /unknown-command");
     expect(requests.filter((request) => request.systemPrompt === "system")).toHaveLength(1);
     view.unmount();
   });

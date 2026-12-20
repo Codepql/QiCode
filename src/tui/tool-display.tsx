@@ -37,6 +37,10 @@ function ToolBlock({ tool }: { tool: ToolBlockInfo }) {
 }
 
 export function formatArgs(args: Record<string, unknown>): string {
+  if (Array.isArray(args.steps)) return `${args.steps.length} 个步骤`;
+  if (typeof args.file_path === "string" && typeof args.symbol === "string") {
+    return truncate(`${args.symbol === "*" ? "声明索引" : args.symbol} · ${args.file_path}`, 80);
+  }
   for (const key of ["command", "file_path", "pattern", "path"]) {
     const value = args[key];
     if (typeof value === "string" && value) return truncate(value, 80);
