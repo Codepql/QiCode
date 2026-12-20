@@ -13,7 +13,7 @@ import { ApprovalQueue } from "./approval-queue.js";
 import { runSession, SessionPersistenceError } from "../session/run-session.js";
 import { continuationPlan } from "../session/progress.js";
 import { planLines } from "../tools/update-plan.js";
-import { calibratedContextTokens, currentUsageAnchor, forceCompact } from "../compact/compact.js";
+import { calibratedContextTokens, CHARS_PER_TOKEN, currentUsageAnchor, forceCompact } from "../compact/compact.js";
 import { inspectSession, mergeRestoredContext, sessionCatalog, sessionState, updateSessionState } from "../session/catalog.js";
 import { ChoiceDialog, type Choice } from "./choice-dialog.js";
 import { defaultPreferences, loadPreferences, preferencesPath, providerKey, savePreferences, validatePreferences, type UiPreferences } from "./preferences.js";
@@ -520,7 +520,7 @@ function AppContent({
   if (!selectedConfig || !displayBudget) {
     return (
       <Box flexDirection="column">
-        <Header version={VERSION} model="选择模型" workDir={workDir} columns={columns} rows={rows} />
+        <Header version={VERSION} model="选择模型" workDir={workDir} columns={columns} rows={rows} highContrast={preferences.highContrast} />
         <ProviderSelect providers={providers} onSelect={setSelectedConfig} />
       </Box>
     );
@@ -1589,12 +1589,12 @@ function AppContent({
   return (
     <Box flexDirection="column">
       {tooSmall && <Box flexDirection="column" width={Math.max(1, columns - 1)} height={Math.max(1, rows - 1)} overflow="hidden">
-        <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} />
+        <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} highContrast={preferences.highContrast} />
         <Text color="yellow" wrap="truncate-end">终端至少需要 40×10；草稿已保留。{exitHint || "Ctrl+C 取消/两次退出"}</Text>
       </Box>}
       <Box flexDirection="column" {...(tooSmall ? { height: 0, overflow: "hidden" as const } : {})}>
         <TerminalFrame columns={columns} rows={rows}
-          header={permissionRequest !== null || teamsDialogOpen || noticeExpanded || panel ? null : <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} />}
+          header={permissionRequest !== null || teamsDialogOpen || noticeExpanded || panel ? null : <Header version={VERSION} model={selectedConfig.model} workDir={workDir} columns={columns} rows={rows} highContrast={preferences.highContrast} />}
           footer={<>
             {showActivity && <Activity active label={activityLabel(status, activeTools, iteration, primaryTask?.status === "运行中" ? primaryTask.plan : undefined, columns)} startedAt={startedAt} highContrast={preferences.highContrast} />}
             <NoticePanel notices={notices} columns={columns} maxHeight={noticeHeight} active={!tooSmall && !permissionRequest && !teamsDialogOpen && !panel} onExpandedChange={setNoticeExpanded} />
@@ -1676,9 +1676,9 @@ function AppContent({
                 columns={columns}
                 busy={busy}
                 teamCount={teammateStates.length}
-                contextTokens={historyTokens + Math.ceil(streamingText.length / 3.5)}
+                contextTokens={historyTokens + Math.ceil(streamingText.length / CHARS_PER_TOKEN)}
                 contextWindow={displayBudget.contextWindow}
-                budgetSource={resolveBudget(selectedConfig.model, modelCapabilities, {}, {}, selectedConfig.base_url).source}
+                budgetSource={displayBudget.source}
                 highContrast={preferences.highContrast}
                 {...(inputTokens === undefined ? {} : { inputTokens })}
                 {...(outputTokens === undefined ? {} : { outputTokens })}

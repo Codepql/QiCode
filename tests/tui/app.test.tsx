@@ -265,7 +265,7 @@ describe("App", () => {
       <App providers={[providerConfig]} workDir="/workspace" />,
     );
 
-    expect(view.lastFrame()).toContain("default");
+    expect(view.lastFrame()).toContain("默认");
     view.unmount();
   });
 
